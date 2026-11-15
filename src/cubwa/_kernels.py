@@ -24,32 +24,53 @@ __device__ __forceinline__ int count_base(u32 w, int c) {
     return __popc(y);
 }
 
-// bwt_occ4: occurrences of A, C, G, T in bwt[0, k]
-__device__ void occ4(const Fm& fm, u64 k, u64 cnt[4]) {
-    if (k == (u64)-1) { cnt[0] = cnt[1] = cnt[2] = cnt[3] = 0; return; }
-    k -= (k >= fm.primary);
-    const u32* p = fm.bwt + ((k >> 7) << 4);
-    const u64* c0 = (const u64*)p;
-    for (int i = 0; i < 4; ++i) cnt[i] = c0[i];
-    p += 8;
-    const u32* end = p + ((k >> 4) - ((k & ~(u64)127) >> 4));
+// One 128-symbol block of the BWT: the counts before it, then 8 words of 16 symbols
+struct Block { uint4 q[4]; };
+
+__device__ __forceinline__ void load_block(const Fm& fm, u64 k, Block& b) {
+    const uint4* p = (const uint4*)(fm.bwt + ((k >> 7) << 4));
+    for (int i = 0; i < 4; ++i) b.q[i] = __ldg(p + i);
+}
+
+__device__ __forceinline__ u32 word(const Block& b, int i) {  // word i of the 8 BWT words
+    const uint4& v = b.q[2 + (i >> 2)];
+    int j = i & 3;
+    return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+}
+
+// bwt_occ4 from a loaded block: occurrences of A, C, G, T in bwt[0, k], k already shifted for the primary
+__device__ __forceinline__ void occ4_block(const Block& b, u64 k, u64 cnt[4]) {
+    const u64* c0 = (const u64*)&b.q[0];
     int n[4] = {0, 0, 0, 0};
-    for (; p < end; ++p) {
-        u32 w = *p;
+    int last = (int)((k >> 4) & 7);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i > last) break;
+        u32 w = word(b, i);
+        if (i == last) w &= ~((1u << ((~k & 15) << 1)) - 1);
         for (int c = 0; c < 4; ++c) n[c] += count_base(w, c);
     }
-    u32 tmp = *p & ~((1u << ((~k & 15) << 1)) - 1);
-    for (int c = 0; c < 4; ++c) n[c] += count_base(tmp, c);
     n[0] -= (int)(~k & 15);  // the masked symbols count as A
-    for (int c = 0; c < 4; ++c) cnt[c] += n[c];
+    for (int c = 0; c < 4; ++c) cnt[c] = c0[c] + n[c];
+}
+
+// bwt_occ4 at k and at l, with both blocks requested before either is counted
+__device__ void occ4_2(const Fm& fm, u64 k, u64 l, u64 ck[4], u64 cl[4]) {
+    bool zk = k == (u64)-1, zl = l == (u64)-1;
+    k -= (k >= fm.primary);
+    l -= (l >= fm.primary);
+    Block bk, bl;
+    if (!zk) load_block(fm, k, bk);
+    if (!zl) load_block(fm, l, bl);
+    if (zk) ck[0] = ck[1] = ck[2] = ck[3] = 0; else occ4_block(bk, k, ck);
+    if (zl) cl[0] = cl[1] = cl[2] = cl[3] = 0; else occ4_block(bl, l, cl);
 }
 
 // bwt_extend: extend the bi-interval ik by one base, backward (is_back) or forward
 __device__ void extend(const Fm& fm, const Intv& ik, Intv ok[4], int is_back) {
     u64 tk[4], tl[4];
     int nb = !is_back;
-    occ4(fm, ik.x[nb] - 1, tk);
-    occ4(fm, ik.x[nb] - 1 + ik.x[2], tl);
+    occ4_2(fm, ik.x[nb] - 1, ik.x[nb] - 1 + ik.x[2], tk, tl);
     for (int i = 0; i < 4; ++i) {
         ok[i].x[nb] = fm.L2[i] + 1 + tk[i];
         ok[i].x[2] = tl[i] - tk[i];
@@ -175,9 +196,20 @@ extern "C" __global__ void scatter_intv(const Intv* out, int cap, const int* cnt
     }
 }
 
-// mem_collect_intv (bwamem.c), one thread per read. Intervals of read r go to
-// out[r * cap : ...], sorted by info; count[r] may exceed cap, then the read is redone.
-extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* L2,
+__device__ void sort_by_info(Out& o) {
+    // equal keys (start << 32 | end) are equal intervals, so any order matches bwa's introsort
+    for (int i = 1; i < o.n; ++i) {
+        Intv v = o.a[i];
+        int j = i - 1;
+        while (j >= 0 && o.a[j].info > v.info) { o.a[j + 1] = o.a[j]; --j; }
+        o.a[j + 1] = v;
+    }
+}
+
+// mem_collect_intv (bwamem.c) ported line by line, one thread per read: the reference for
+// collect_intv below, which gives the same intervals faster. Intervals of read reads[t] go to
+// out[t * cap : ...], sorted by info; count[t] may exceed cap, then the read is redone.
+extern "C" __global__ void collect_intv_direct(const u32* bwt, u64 primary, const u64* L2,
                                         const unsigned char* seqs, const long long* off, const int* lens,
                                         const int* reads, int n_reads, Intv* out, int cap, int* count,
                                         int min_seed_len, int split_len, int split_width, int max_mem_intv) {
@@ -218,13 +250,234 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
         }
     }
     count[t] = o.n;
-    if (o.n > o.cap) return;
-    // sort by info (start << 32 | end); equal keys are equal intervals, so any order matches bwa
-    for (int i = 1; i < o.n; ++i) {
-        Intv v = o.a[i];
-        int j = i - 1;
-        while (j >= 0 && o.a[j].info > v.info) { o.a[j + 1] = o.a[j]; --j; }
-        o.a[j + 1] = v;
+    if (o.n <= o.cap) sort_by_info(o);
+}
+
+// ------------------------------------------------- mem_collect_intv as a state machine
+//
+// The same steps as collect_intv_direct, but each thread runs them as a state machine that
+// stops whenever it needs an extension. The kernel loop then extends for all the threads of a
+// warp at once, from one call site: the threads of a warp work on different reads, and with
+// the direct port they reach their extensions in different loops, so the warp ran each loop
+// apart (6x slower on 150 bp reads).
+
+enum Pc {
+    P1_LOOP, P2_LOOP, P3_LOOP, FINISH,  // passes of mem_collect_intv
+    SMEM_START, FWD_LOOP, FWD_AFTER, BWD_OUTER, BWD_INNER, BWD_AFTER,  // bwt_smem1
+    SS_LOOP, SS_AFTER  // bwt_seed_strategy1
+};
+
+struct Sm {
+    int pc, caller;      // where we are, and which pass called bwt_smem1 (P1_LOOP or P2_LOOP)
+    int sx, min_intv;    // bwt_smem1: start and minimum interval size
+    int i, j, c, nc, np, flip, ret, seg, any;
+    long long last_start;
+    int x, k, old_n;     // pass 1 and 3: position; pass 2: the SMEM it re-seeds
+    int ss_x;            // bwt_seed_strategy1: start
+    Intv ik;
+    Intv req;            // the extension asked for, and its direction
+    int req_back;
+};
+
+// Run until the next extension is needed (return true, with sm.req set) or the read is done.
+// ok holds the result of the extension asked for last.
+__device__ __forceinline__ bool advance(Sm& sm, const Fm& fm, const Intv ok[4], int len, const unsigned char* q, Out& o,
+                        Intv* A, Intv* B, int min_seed_len, int split_len, int split_width, int max_mem_intv) {
+    Intv* prev = sm.flip ? B : A;
+    Intv* curr = sm.flip ? A : B;
+    for (;;) {
+        switch (sm.pc) {
+        // ---------------------------------------------------------------- pass 1: all SMEMs
+        case P1_LOOP:
+            if (sm.x >= len) {
+                sm.old_n = o.n < o.cap ? o.n : o.cap;
+                sm.k = 0;
+                sm.pc = P2_LOOP;
+                break;
+            }
+            if (q[sm.x] < 4) {
+                sm.sx = sm.x; sm.min_intv = 1; sm.caller = P1_LOOP; sm.pc = SMEM_START;
+            } else ++sm.x;
+            break;
+        // ---------------------------------------------------------------- pass 2: re-seeding
+        case P2_LOOP: {
+            if (sm.k >= sm.old_n) {
+                sm.x = 0;
+                sm.pc = max_mem_intv > 0 ? P3_LOOP : FINISH;
+                break;
+            }
+            Intv p = o.a[sm.k];
+            int start = (int)(p.info >> 32), end = (int)(u32)p.info;
+            if (end - start < split_len || p.x[2] > (u64)split_width) { ++sm.k; break; }
+            sm.sx = (start + end) >> 1; sm.min_intv = (int)p.x[2] + 1; sm.caller = P2_LOOP; sm.pc = SMEM_START;
+            break;
+        }
+        // ---------------------------------------------------------------- pass 3: LAST-like
+        case P3_LOOP:
+            if (sm.x >= len) { sm.pc = FINISH; break; }
+            if (q[sm.x] < 4) {
+                sm.ss_x = sm.x;
+                set_intv(fm, q[sm.x], sm.ik);
+                sm.i = sm.x + 1;
+                sm.pc = SS_LOOP;
+            } else ++sm.x;
+            break;
+        case SS_LOOP:
+            if (sm.i >= len) { sm.x = len; sm.pc = P3_LOOP; break; }
+            if (q[sm.i] < 4) {
+                sm.c = 3 - q[sm.i];
+                sm.req = sm.ik; sm.req_back = 0; sm.pc = SS_AFTER;
+                return true;
+            }
+            sm.x = sm.i + 1; sm.pc = P3_LOOP;
+            break;
+        case SS_AFTER:
+            if (ok[sm.c].x[2] < (u64)max_mem_intv && sm.i - sm.ss_x >= min_seed_len) {
+                Intv m = ok[sm.c];
+                m.info = (u64)sm.ss_x << 32 | (u64)(sm.i + 1);
+                if (m.x[2] > 0) push(o, m);  // an empty interval is below max_intv too
+                sm.x = sm.i + 1; sm.pc = P3_LOOP;
+                break;
+            }
+            sm.ik = ok[sm.c]; ++sm.i; sm.pc = SS_LOOP;
+            break;
+        case FINISH:
+            return false;
+        // ---------------------------------------------------------------- bwt_smem1
+        case SMEM_START:
+            if (q[sm.sx] > 3) {  // never true for the callers above; kept as in bwa
+                sm.ret = sm.sx + 1;
+                goto smem_return;
+            }
+            if (sm.min_intv < 1) sm.min_intv = 1;
+            set_intv(fm, q[sm.sx], sm.ik);
+            sm.ik.info = sm.sx + 1;
+            sm.nc = 0;
+            sm.i = sm.sx + 1;
+            sm.pc = FWD_LOOP;
+            break;
+        case FWD_LOOP:  // forward search
+            if (sm.i >= len) {
+                curr[sm.nc++] = sm.ik;  // reached the end of the read
+                goto fwd_done;
+            }
+            if (q[sm.i] < 4) {
+                sm.c = 3 - q[sm.i];
+                sm.req = sm.ik; sm.req_back = 0; sm.pc = FWD_AFTER;
+                return true;
+            }
+            curr[sm.nc++] = sm.ik;  // an ambiguous base ends the extension
+            goto fwd_done;
+        case FWD_AFTER:
+            if (ok[sm.c].x[2] != sm.ik.x[2]) {
+                curr[sm.nc++] = sm.ik;
+                if (ok[sm.c].x[2] < (u64)sm.min_intv) goto fwd_done;
+            }
+            sm.ik = ok[sm.c];
+            sm.ik.info = sm.i + 1;
+            ++sm.i;
+            sm.pc = FWD_LOOP;
+            break;
+        fwd_done:
+            reverse(curr, sm.nc);
+            sm.ret = (int)curr[0].info;
+            sm.flip ^= 1; { Intv* t = curr; curr = prev; prev = t; }
+            sm.np = sm.nc;
+            sm.seg = o.n; sm.any = 0; sm.last_start = 0;
+            sm.i = sm.sx - 1;
+            sm.pc = BWD_OUTER;
+            break;
+        case BWD_OUTER:  // backward search, position i
+            if (sm.i < -1) goto bwd_done;
+            sm.c = sm.i < 0 ? -1 : q[sm.i] < 4 ? q[sm.i] : -1;
+            sm.nc = 0; sm.j = 0;
+            sm.pc = BWD_INNER;
+            break;
+        case BWD_INNER:
+            if (sm.j >= sm.np) {
+                if (sm.nc == 0) goto bwd_done;
+                sm.flip ^= 1; { Intv* t = curr; curr = prev; prev = t; }
+                sm.np = sm.nc;
+                --sm.i;
+                sm.pc = BWD_OUTER;
+                break;
+            }
+            if (sm.c >= 0) {
+                sm.req = prev[sm.j]; sm.req_back = 1; sm.pc = BWD_AFTER;
+                return true;
+            }
+            sm.pc = BWD_AFTER;  // no extension at the start of the read or at an ambiguous base
+            break;
+        case BWD_AFTER: {
+            const Intv& p = prev[sm.j];
+            if (sm.c < 0 || ok[sm.c].x[2] < (u64)sm.min_intv) {
+                if (sm.nc == 0 && (!sm.any || sm.i + 1 < sm.last_start)) {  // skip contained matches
+                    Intv m = p;
+                    m.info |= (u64)(sm.i + 1) << 32;
+                    sm.any = 1;
+                    sm.last_start = sm.i + 1;
+                    if ((int)((u32)m.info - (u32)(m.info >> 32)) >= min_seed_len) push(o, m);
+                }
+            } else if (sm.nc == 0 || ok[sm.c].x[2] != curr[sm.nc - 1].x[2]) {
+                Intv v = ok[sm.c];
+                v.info = p.info;
+                curr[sm.nc++] = v;
+            }
+            ++sm.j;
+            sm.pc = BWD_INNER;
+            break;
+        }
+        bwd_done:
+            if (o.n <= o.cap) reverse(o.a + sm.seg, o.n - sm.seg);  // sorted by start
+        smem_return:
+            if (sm.caller == P1_LOOP) {
+                sm.x = sm.ret;
+                sm.pc = P1_LOOP;
+            } else {
+                ++sm.k;
+                sm.pc = P2_LOOP;
+            }
+            break;
+        }
+    }
+}
+
+// mem_collect_intv (bwamem.c), all extensions of a warp from one call site. Each lane takes
+// reads from a shared counter (next) until none are left, so lanes whose reads need little
+// work do not idle beside a busy one. Intervals of the i-th read taken (reads[i]) go to
+// out[i * cap : ...], sorted by info; count[i] may exceed cap, then the read is redone.
+extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* L2,
+                                        const unsigned char* seqs, const long long* off, const int* lens,
+                                        const int* reads, int n_reads, Intv* out, int cap, int* count, int* next,
+                                        int min_seed_len, int split_len, int split_width, int max_mem_intv) {
+    Fm fm;
+    fm.bwt = bwt; fm.primary = primary;
+    for (int i = 0; i < 5; ++i) fm.L2[i] = L2[i];
+    Intv A[MAX_LEN + 1], B[MAX_LEN + 1], ok[4];
+    Sm sm;
+    Out o;
+    const unsigned char* q = 0;
+    int len = 0, slot = -1;
+    bool more = false;
+    for (;;) {
+        // lanes without a read take the next ones; each read starts with the steps before its first extension
+        while (!more) {
+            if (slot >= 0) {  // finish the read just done
+                count[slot] = o.n;
+                if (o.n <= o.cap) sort_by_info(o);
+            }
+            slot = atomicAdd(next, 1);
+            if (slot >= n_reads) { slot = -1; break; }
+            int r = reads[slot];
+            q = seqs + off[r];
+            len = lens[r];
+            o.a = out + (long long)slot * cap; o.n = 0; o.cap = cap;
+            sm.pc = P1_LOOP; sm.x = 0; sm.flip = 0;
+            more = advance(sm, fm, ok, len, q, o, A, B, min_seed_len, split_len, split_width, max_mem_intv);
+        }
+        if (!__any_sync(0xffffffffu, more)) break;
+        if (more) extend(fm, sm.req, ok, sm.req_back);  // the lanes that need it, together
+        if (more) more = advance(sm, fm, ok, len, q, o, A, B, min_seed_len, split_len, split_width, max_mem_intv);
     }
 }
 """
