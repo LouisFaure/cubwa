@@ -13,9 +13,9 @@ import time
 
 import cupy as cp
 
+from cubwa.chain import chain_reads
 from cubwa.fastq import read_groups
 from cubwa.index import BwaIndex
-from cubwa.chain import chain_reads
 from cubwa.seeds import collect_intervals
 
 
