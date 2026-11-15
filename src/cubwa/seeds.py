@@ -11,9 +11,8 @@ from .index import BwaIndex
 from .options import MemOptions
 
 INTV_DTYPE = np.dtype([("x0", "<u8"), ("x1", "<u8"), ("x2", "<u8"), ("info", "<u8")])
-THREADS = 128
+THREADS = 64  # slightly faster than 128 or 256 on an A100
 FIRST_CAP = 32  # interval slots per read in the first round
-RESIDENT_THREADS = 108 * 1024  # about what fits on an A100 at once
 
 
 @dataclass
@@ -64,7 +63,6 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
         m = int(todo.size)
         out = cp.empty(m * cap, dtype=INTV_DTYPE)
         cnt = cp.zeros(m, dtype=cp.int32)
-        nxt = cp.zeros(1, dtype=cp.int32)  # the next read to take
         args = (
             index.bwt,
             np.uint64(index.primary),
@@ -77,14 +75,12 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
             out,
             np.int32(cap),
             cnt,
-            nxt,
             np.int32(opt.min_seed_len),
             np.int32(opt.split_len),
             np.int32(opt.split_width),
             np.int32(opt.max_mem_intv),
         )
-        threads = min(m, RESIDENT_THREADS)  # each thread takes reads until none are left
-        fn(((threads + THREADS - 1) // THREADS,), (THREADS,), args)
+        fn(((m + THREADS - 1) // THREADS,), (THREADS,), args)
         ok = cnt <= cap
         counts[todo[ok]] = cnt[ok]
         rounds.append((todo, out, cnt, cap))
