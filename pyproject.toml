@@ -1,0 +1,56 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = [ "hatch-vcs", "hatchling" ]
+
+[project]
+name = "cubwa"
+description = "Align short reads on the GPU, with the same output as bwa mem"
+readme = "README.md"
+keywords = [ "BWA", "alignment", "FASTQ", "GPU", "RAPIDS" ]
+license = "GPL-3.0-or-later"
+authors = [ { name = "Louis Faure" } ]
+requires-python = ">=3.11"
+classifiers = [
+  "Environment :: GPU :: NVIDIA CUDA :: 12",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dynamic = [ "version" ]
+dependencies = [
+  "isal>=1.9.1",
+  "numpy>=2",
+]
+scripts.cubwa = "cubwa.cli:main"
+optional-dependencies.rapids-cu12 = [
+  "cupy-cuda12x[ctk]>=14",
+]
+
+[dependency-groups]
+dev = [ "ruff>=0.17" ]
+bench = [
+  "nvidia-ml-py>=12",
+  "psutil>=6",
+]
+test = [
+  "pytest>=9",
+  "pytest-xdist>=3.8",
+]
+
+[tool.hatch]
+version.source = "vcs"
+version.fallback-version = "0.0.0"
+
+[tool.uv]
+default-groups = [ "dev", "test" ]
+
+[tool.ruff]
+line-length = 120
+src = [ "src" ]
+lint.select = [ "B", "E", "F", "I", "UP", "W", "BLE", "SIM" ]
+
+[tool.pytest]
+testpaths = [ "tests" ]
+addopts = [ "--import-mode=importlib" ]
+pythonpath = [ "tests" ]

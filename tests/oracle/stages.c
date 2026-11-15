@@ -1,0 +1,77 @@
+// Print the intermediate results of bwa mem 0.7.19, stage by stage, so that
+// each cubwa stage can be compared with bwa itself.
+//
+// It includes bwamem.c to reach its static functions; build it with
+// tests/oracle/build.sh, against the objects of .ref/bwa without bwamem.o.
+//
+// Usage: stages <stage> <index prefix> <reads.fq[.gz]>
+//   intv   the SA intervals of mem_collect_intv, sorted as bwa sorts them:
+//          read, qbeg, qend, x0, x1, x2
+
+#include <time.h>
+#include <zlib.h>
+#include "bwamem.c"
+#include "kseq.h"
+KSEQ_DECLARE(gzFile)
+
+static double t_stage;  // CPU seconds in the stage itself, printed to stderr
+
+static double now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void stage_intv(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, int n, long long offset)
+{
+	smem_aux_t *a = smem_aux_init();
+	for (int r = 0; r < n; ++r) {
+		uint8_t *s = (uint8_t *)seqs[r].seq;
+		for (int i = 0; i < seqs[r].l_seq; ++i)
+			s[i] = s[i] < 4 ? s[i] : nst_nt4_table[(int)s[i]];
+		double t = now();
+		mem_collect_intv(opt, idx->bwt, seqs[r].l_seq, s, a);
+		t_stage += now() - t;
+		for (size_t i = 0; i < a->mem.n; ++i) {
+			bwtintv_t *p = &a->mem.a[i];
+			printf("%lld\t%u\t%u\t%llu\t%llu\t%llu\n", offset + r, (uint32_t)(p->info >> 32), (uint32_t)p->info,
+			       (unsigned long long)p->x[0], (unsigned long long)p->x[1], (unsigned long long)p->x[2]);
+		}
+	}
+	smem_aux_destroy(a);
+}
+
+int main(int argc, char *argv[])
+{
+	if (argc < 4) {
+		fprintf(stderr, "Usage: stages <intv> <index prefix> <reads.fq[.gz]>\n");
+		return 1;
+	}
+	mem_opt_t *opt = mem_opt_init();
+	bwaidx_t *idx = bwa_idx_load(argv[2], BWA_IDX_ALL);
+	if (idx == 0) return 1;
+	gzFile fp = gzopen(argv[3], "r");
+	kseq_t *ks = kseq_init(fp);
+	long long offset = 0;
+	int n;
+	bseq1_t *seqs;
+	while ((seqs = bseq_read(opt->chunk_size, &n, ks, 0)) != 0) {
+		if (strcmp(argv[1], "intv") == 0) stage_intv(opt, idx, seqs, n, offset);
+		else {
+			fprintf(stderr, "unknown stage %s\n", argv[1]);
+			return 1;
+		}
+		for (int i = 0; i < n; ++i) {
+			free(seqs[i].name); free(seqs[i].comment); free(seqs[i].seq); free(seqs[i].qual);
+		}
+		free(seqs);
+		offset += n;
+	}
+	fprintf(stderr, "stage %s: %lld reads, %.3f s on one thread\n", argv[1], offset, t_stage);
+	kseq_destroy(ks);
+	gzclose(fp);
+	bwa_idx_destroy(idx);
+	free(opt);
+	return 0;
+}
