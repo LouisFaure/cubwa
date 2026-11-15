@@ -14,7 +14,7 @@ stage is checked against bwa itself: `tests/oracle/stages.c` compiles bwa's
 | FASTQ batches | `bseq_read` | done, host side |
 | Index on the GPU | `bwa_idx_load` | done |
 | Seeding: SMEMs, re-seeding, LAST-like seeds | `mem_collect_intv` | done, matches bwa on test data and GRCh38 |
-| SA lookup, chaining | `mem_chain` | |
+| SA lookup, chaining | `mem_chain` | done, matches bwa on test data and GRCh38 |
 | Chain filtering | `mem_chain_flt`, `mem_flt_chained_seeds` | |
 | Seed extension | `mem_chain2aln`, `ksw_extend2` | |
 | Dedup, primary, MAPQ | `mem_sort_dedup_patch`, `mem_mark_primary_se` | |

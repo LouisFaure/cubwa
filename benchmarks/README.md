@@ -44,21 +44,25 @@ at once; the bwa batches stay marked for the insert-size statistics.
 thread, parsing on the GPU). GPU memory is the peak of the CuPy pool, index
 included.
 
-| Set | Group | Index load | FASTQ | Seeding | Peak GPU memory |
+| Set | Index load | FASTQ | Seeding | Chaining | Peak GPU memory |
 |---|---:|---:|---:|---:|---:|
-| `atac5M` | 100 Mb | 5.0 s | 1.1 s | 1.8 s | 10.2 GiB |
-| `wgs5M` | 100 Mb | 4.9 s | 2.1 s | 10.6 s | 7.5 GiB |
-| `wgs5M` | 300 Mb | 4.9 s | 2.2 s | 8.9 s | 11.8 GiB |
+| `atac5M` | 5.0 s | 1.2 s | 1.6 s | 1.2 s | 15.8 GiB |
+| `wgs5M` | 5.0 s | 2.2 s | 9.5 s | 3.0 s | 15.9 GiB |
 
-The index takes 5.0 GiB of GPU memory.
+Groups of 100 Mb. The index (BWT, SA, packed reference) takes 5.0 GiB of GPU
+memory. Chaining keeps scratch room for one chain per hit, most of the peak.
 
-Seeding (`mem_collect_intv`) per read, against bwa on one thread
-(`tests/oracle/stages`, 500k reads of R1):
+Per read, against bwa on one thread (`tests/oracle/stages`, 500k reads of
+R1; bwa's chaining is its `mem_chain` time minus seeding):
 
-| Set | bwa, 1 thread | cubwa |
-|---|---:|---:|
-| `atac5M` | 25.5 µs | 0.18 µs |
-| `wgs5M` | 77.6 µs | 1.06 µs |
+| Set | Stage | bwa, 1 thread | cubwa |
+|---|---|---:|---:|
+| `atac5M` | seeding | 25–31 µs | 0.16 µs |
+| `atac5M` | chaining | 54 µs | 0.12 µs |
+| `wgs5M` | seeding | 78–98 µs | 0.95 µs |
+| `wgs5M` | chaining | 118 µs | 0.30 µs |
+
+bwa's times vary with the other jobs on the node.
 
 The second seeding pass (re-seeding inside long SMEMs) takes most of the WGS
 time: almost every simulated 150 bp read has a full-length exact match.

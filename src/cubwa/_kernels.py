@@ -255,6 +255,258 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
     if (o.n <= o.cap) sort_by_info(o);
 }
 
+
+// ------------------------------------------------------------------ SA lookup and chaining
+
+// bwt_B0: the BWT symbol at k (k already without the sentinel)
+__device__ __forceinline__ int bwt_b0(const u32* bwt, u64 k) {
+    return (bwt[((k >> 7) << 4) + 8 + ((k & 0x7f) >> 4)] >> ((~k & 15) << 1)) & 3;
+}
+
+// bwt_occ: occurrences of c in bwt[0, k]
+__device__ u64 occ1(const Fm& fm, u64 seq_len, u64 k, int c) {
+    if (k == seq_len) return fm.L2[c + 1] - fm.L2[c];
+    if (k == (u64)-1) return 0;
+    k -= (k >= fm.primary);
+    Block b;
+    load_block(fm, k, b);
+    int n = 0, last = (int)((k >> 4) & 7);
+    for (int i = 0; i <= last; ++i) {
+        u32 w = word(b, i);
+        if (i == last) w &= ~((1u << ((~k & 15) << 1)) - 1);
+        n += count_base(w, c);
+    }
+    if (c == 0) n -= (int)(~k & 15);
+    return ((const u64*)&b.q[0])[c] + n;
+}
+
+// bwt_sa: the reference position of SA row k, walking to the nearest sampled row
+__device__ u64 bwt_sa(const Fm& fm, u64 seq_len, const u64* sa, u64 sa_intv, u64 k) {
+    u64 s = 0, mask = sa_intv - 1;
+    while (k & mask) {
+        ++s;
+        // bwt_invPsi
+        u64 x = k - (k > fm.primary);
+        int c = bwt_b0(fm.bwt, x);
+        u64 v = fm.L2[c] + occ1(fm, seq_len, k, c);
+        k = k == fm.primary ? 0 : v;
+    }
+    return s + sa[k / sa_intv];
+}
+
+// bns_pos2rid: the contig holding forward position pos_f
+__device__ int pos2rid(const long long* offsets, int n_seqs, long long l_pac, long long pos_f) {
+    if (pos_f >= l_pac) return -1;
+    int left = 0, mid = 0, right = n_seqs;
+    while (left < right) {
+        mid = (left + right) >> 1;
+        if (pos_f >= offsets[mid]) {
+            if (mid == n_seqs - 1) break;
+            if (pos_f < offsets[mid + 1]) break;
+            left = mid + 1;
+        } else right = mid;
+    }
+    return mid;
+}
+
+__device__ __forceinline__ long long depos(long long l_pac, long long pos) {
+    return pos >= l_pac ? (l_pac << 1) - 1 - pos : pos;
+}
+
+// bns_intv2rid: the contig of [rb, re), -1 when it spans two contigs, -2 across the strands
+__device__ int intv2rid(const long long* offsets, int n_seqs, long long l_pac, long long rb, long long re) {
+    if (rb < l_pac && re > l_pac) return -2;
+    int rid_b = pos2rid(offsets, n_seqs, l_pac, depos(l_pac, rb));
+    int rid_e = rb < re ? pos2rid(offsets, n_seqs, l_pac, depos(l_pac, re - 1)) : rid_b;
+    return rid_b == rid_e ? rid_b : -1;
+}
+
+// The position and contig of each hit: SA row sa_row[h], seed length len[h]
+extern "C" __global__ void locate_hits(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const u64* sa,
+                                       u64 sa_intv, const long long* offsets, int n_seqs, long long l_pac,
+                                       const u64* sa_row, const int* len, long long n, long long* rbeg, int* rid) {
+    long long h = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= n) return;
+    Fm fm;
+    fm.bwt = bwt; fm.primary = primary;
+    for (int i = 0; i < 5; ++i) fm.L2[i] = L2[i];
+    long long p = (long long)bwt_sa(fm, seq_len, sa, sa_intv, sa_row[h]);
+    rbeg[h] = p;
+    rid[h] = intv2rid(offsets, n_seqs, l_pac, p, p + len[h]);
+}
+
+// --- mem_chain: the kbtree of bwa (kbtree.h), keys compared by chain position. bwa sizes the
+// nodes from KB_DEFAULT_SIZE = 512 bytes and a 40-byte mem_chain_t: t = 5.
+#define KB_T 5
+#define KB_MAX (2 * KB_T - 1)
+
+struct KbNode { int n, internal; int key[KB_MAX]; int ptr[KB_MAX + 1]; };
+
+struct Chains {     // the chains of one read
+    long long* pos; int* rid; int* n;
+    long long* first_rbeg; int* first_qbeg;
+    long long* last_rbeg; int* last_qbeg; int* last_len;
+};
+
+__device__ __forceinline__ int kb_cmp(long long a, long long b) { return (b < a) - (a < b); }
+
+__device__ int kb_getp_aux(const KbNode* x, const long long* pos, long long k, int* r) {
+    int tr, *rr = r ? r : &tr, begin = 0, end = x->n;
+    if (x->n == 0) return -1;
+    while (begin < end) {
+        int mid = (begin + end) >> 1;
+        if (kb_cmp(pos[x->key[mid]], k) < 0) begin = mid + 1;
+        else end = mid;
+    }
+    if (begin == x->n) { *rr = 1; return x->n - 1; }
+    if ((*rr = kb_cmp(k, pos[x->key[begin]])) < 0) --begin;
+    return begin;
+}
+
+// kb_intervalp: the chain at or just before position k (-1 if none)
+__device__ int kb_lower(const KbNode* nodes, int root, const long long* pos, long long k) {
+    int lower = -1, r = 0, x = root;
+    while (x >= 0) {
+        const KbNode* nd = nodes + x;
+        int i = kb_getp_aux(nd, pos, k, &r);
+        if (i >= 0 && r == 0) return nd->key[i];
+        if (i >= 0) lower = nd->key[i];
+        if (!nd->internal) return lower;
+        x = nd->ptr[i + 1];
+    }
+    return lower;
+}
+
+__device__ void kb_split(KbNode* nodes, int& n_nodes, int xi, int i, int yi) {
+    KbNode* x = nodes + xi;
+    KbNode* y = nodes + yi;
+    int zi = n_nodes++;
+    KbNode* z = nodes + zi;
+    z->internal = y->internal;
+    z->n = KB_T - 1;
+    for (int j = 0; j < KB_T - 1; ++j) z->key[j] = y->key[KB_T + j];
+    if (y->internal)
+        for (int j = 0; j < KB_T; ++j) z->ptr[j] = y->ptr[KB_T + j];
+    y->n = KB_T - 1;
+    for (int j = x->n; j >= i + 1; --j) x->ptr[j + 1] = x->ptr[j];
+    x->ptr[i + 1] = zi;
+    for (int j = x->n - 1; j >= i; --j) x->key[j + 1] = x->key[j];
+    x->key[i] = y->key[KB_T - 1];
+    ++x->n;
+}
+
+// kb_putp: insert chain c (at pos[c])
+__device__ void kb_put(KbNode* nodes, int& n_nodes, int& root, const long long* pos, int c) {
+    long long k = pos[c];
+    if (nodes[root].n == KB_MAX) {
+        int s = n_nodes++;
+        nodes[s].internal = 1; nodes[s].n = 0; nodes[s].ptr[0] = root;
+        kb_split(nodes, n_nodes, s, 0, root);
+        root = s;
+    }
+    int xi = root;
+    for (;;) {
+        KbNode* x = nodes + xi;
+        if (!x->internal) {
+            int i = kb_getp_aux(x, pos, k, 0);
+            for (int j = x->n - 1; j > i; --j) x->key[j + 1] = x->key[j];
+            x->key[i + 1] = c;
+            ++x->n;
+            return;
+        }
+        int i = kb_getp_aux(x, pos, k, 0) + 1;
+        if (nodes[x->ptr[i]].n == KB_MAX) {
+            kb_split(nodes, n_nodes, xi, i, x->ptr[i]);
+            if (kb_cmp(k, pos[x->key[i]]) > 0) ++i;
+        }
+        xi = x->ptr[i];
+    }
+}
+
+// mem_chain (bwamem.c) for one read per thread. The hits of read r are hits[hstart[r] : hstart[r+1]],
+// in bwa's order; hit h of interval iv. Chain scratch for read r starts at hstart[r], nodes at nstart[r].
+// Output: for each hit, the chain it opened or joined (-1: skipped, -2: contained in a chain), and
+// for each chain its rank in bwa's chain order; n_chains[r] and frac_rep[r].
+extern "C" __global__ void chain_reads(int n_reads, const int* lens, const long long* istart, const int* qbeg,
+                                       const int* qend, const u64* x2, const long long* hstart,
+                                       const long long* hrbeg, const int* hrid, const int* hiv,
+                                       const unsigned char* contig_alt, long long l_pac, int w, int max_chain_gap,
+                                       int max_occ, int min_seed_len, long long* cpos, int* crid, int* cn,
+                                       long long* cfr, int* cfq, long long* clr, int* clq, int* cll,
+                                       const long long* nstart, KbNode* nodes_all, int* hit_chain, int* crank,
+                                       int* n_chains, float* frac_rep) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_reads) return;
+    long long h0 = hstart[r], h1 = hstart[r + 1];
+    int len = lens[r];
+    // frac_rep: the read covered by intervals with more than max_occ hits
+    int b = 0, e = 0, l_rep = 0;
+    for (long long i = istart[r]; i < istart[r + 1]; ++i) {
+        if (x2[i] <= (u64)max_occ) continue;
+        int sb = qbeg[i], se = qend[i];
+        if (sb > e) { l_rep += e - b; b = sb; e = se; }
+        else e = e > se ? e : se;
+    }
+    l_rep += e - b;
+    frac_rep[r] = (float)l_rep / len;
+    long long* pos = cpos + h0; int* rid = crid + h0; int* n = cn + h0;
+    long long* fr = cfr + h0; int* fq = cfq + h0; long long* lr = clr + h0; int* lq = clq + h0; int* ll = cll + h0;
+    KbNode* nodes = nodes_all + nstart[r];
+    int nc = 0, n_nodes = 1, root = 0;
+    nodes[0].n = 0; nodes[0].internal = 0;
+    if (len < min_seed_len) h1 = h0;  // mem_chain returns no chain
+    for (long long h = h0; h < h1; ++h) {
+        int srid = hrid[h];
+        if (srid < 0) { hit_chain[h] = -1; continue; }
+        int iv = hiv[h];
+        long long rb = hrbeg[h];
+        int qb = qbeg[iv], sl = qend[iv] - qbeg[iv];
+        int to_add = 1, joined = -1;
+        if (nc > 0) {
+            int c = kb_lower(nodes, root, pos, rb);
+            if (c >= 0 && srid == rid[c]) {  // test_and_merge
+                long long rend = lr[c] + ll[c];
+                int qe = lq[c] + ll[c];
+                if (qb >= fq[c] && qb + sl <= qe && rb >= fr[c] && rb + sl <= rend) {
+                    to_add = 0; joined = -2;  // contained seed; do nothing
+                } else if (!((lr[c] < l_pac || fr[c] < l_pac) && rb >= l_pac)) {
+                    long long x = qb - lq[c], y = rb - lr[c];
+                    if (y >= 0 && x - y <= w && y - x <= w && x - ll[c] < max_chain_gap && y - ll[c] < max_chain_gap) {
+                        lr[c] = rb; lq[c] = qb; ll[c] = sl; ++n[c];
+                        to_add = 0; joined = c;
+                    }
+                }
+            }
+        }
+        if (to_add) {
+            int c = nc++;
+            pos[c] = rb; rid[c] = srid; n[c] = 1;
+            fr[c] = rb; fq[c] = qb; lr[c] = rb; lq[c] = qb; ll[c] = sl;
+            kb_put(nodes, n_nodes, root, pos, c);
+            joined = c;
+        }
+        hit_chain[h] = joined;
+    }
+    // __kb_traverse: in-order, which gives bwa's chain order
+    int* rank = crank + h0;
+    int stack_x[32], stack_i[32], sp = 0, k = 0;
+    if (nc > 0) { stack_x[0] = root; stack_i[0] = 0; sp = 1; }
+    while (sp > 0) {
+        int x = stack_x[sp - 1], i = stack_i[sp - 1];
+        const KbNode* nd = nodes + x;
+        if (i > nd->n) { --sp; continue; }
+        if (nd->internal && i >= 0 && stack_i[sp - 1] >= 0) {
+            // descend into child i first, then come back for key i
+            stack_i[sp - 1] = -(i + 1);
+            stack_x[sp] = nd->ptr[i]; stack_i[sp] = 0; ++sp;
+            continue;
+        }
+        if (i < 0) i = -i - 1;  // back from child i
+        if (i < nd->n) rank[nd->key[i]] = k++;
+        stack_i[sp - 1] = i + 1;
+    }
+    n_chains[r] = nc;
+}
 """
 
 

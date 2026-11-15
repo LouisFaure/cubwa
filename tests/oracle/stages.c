@@ -7,6 +7,8 @@
 // Usage: stages <stage> <index prefix> <reads.fq[.gz]>
 //   intv   the SA intervals of mem_collect_intv, sorted as bwa sorts them:
 //          read, qbeg, qend, x0, x1, x2
+//   chain  the chains of mem_chain, in bwa's order, one line per seed:
+//          read, chain, rid, pos, is_alt, frac_rep (hex float), seed, rbeg, qbeg, len, score
 
 #include <time.h>
 #include <zlib.h>
@@ -42,10 +44,32 @@ static void stage_intv(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs,
 	smem_aux_destroy(a);
 }
 
+static void stage_chain(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, int n, long long offset)
+{
+	for (int r = 0; r < n; ++r) {
+		uint8_t *s = (uint8_t *)seqs[r].seq;
+		for (int i = 0; i < seqs[r].l_seq; ++i)
+			s[i] = s[i] < 4 ? s[i] : nst_nt4_table[(int)s[i]];
+		double t = now();
+		mem_chain_v chn = mem_chain(opt, idx->bwt, idx->bns, seqs[r].l_seq, s, 0);
+		t_stage += now() - t;
+		for (size_t i = 0; i < chn.n; ++i) {
+			mem_chain_t *c = &chn.a[i];
+			for (int j = 0; j < c->n; ++j) {
+				mem_seed_t *d = &c->seeds[j];
+				printf("%lld\t%zu\t%d\t%lld\t%d\t%a\t%d\t%lld\t%d\t%d\t%d\n", offset + r, i, c->rid, (long long)c->pos,
+				       c->is_alt, c->frac_rep, j, (long long)d->rbeg, d->qbeg, d->len, d->score);
+			}
+			free(c->seeds);
+		}
+		free(chn.a);
+	}
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc < 4) {
-		fprintf(stderr, "Usage: stages <intv> <index prefix> <reads.fq[.gz]>\n");
+		fprintf(stderr, "Usage: stages <intv|chain> <index prefix> <reads.fq[.gz]>\n");
 		return 1;
 	}
 	mem_opt_t *opt = mem_opt_init();
@@ -58,6 +82,7 @@ int main(int argc, char *argv[])
 	bseq1_t *seqs;
 	while ((seqs = bseq_read(opt->chunk_size, &n, ks, 0)) != 0) {
 		if (strcmp(argv[1], "intv") == 0) stage_intv(opt, idx, seqs, n, offset);
+		else if (strcmp(argv[1], "chain") == 0) stage_chain(opt, idx, seqs, n, offset);
 		else {
 			fprintf(stderr, "unknown stage %s\n", argv[1]);
 			return 1;
