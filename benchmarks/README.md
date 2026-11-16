@@ -33,8 +33,10 @@ whole process tree; GPU memory the peak device memory in use.
 | `wgs5M` | cubwa (46f6665) | 37.8 s | 1.5 GiB | 22.1 GiB | 100% of 10,000,006 records |
 | `atac5M` | cubwa (9ae366a) | 20.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
 | `wgs5M` | cubwa (9ae366a) | 31.8 s | 1.5 GiB | 20.9 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (7d5eaa3) | 16.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (7d5eaa3) | 29.4 s | 1.5 GiB | 21.9 GiB | 100% of 10,000,006 records |
 
-cubwa (9ae366a) is 2.6x faster than Parabricks on `atac5M` and 1.6x on
+cubwa (7d5eaa3) is 3.2x faster than Parabricks on `atac5M` and 1.8x on
 `wgs5M`, with less GPU and far less host memory. Wall times include loading
 the index (0.7 s, from the page cache) and assume the kernels are already
 compiled: a first run builds them, about 10 s per read-length bucket.
@@ -59,6 +61,15 @@ reads, extension went from 0.40 to 0.32 s and seeding from 0.47 to 0.20 s; on
 2M ATAC reads, from 0.54 to 0.28 s and from 0.29 to 0.18 s. On 1M WGS pairs
 (stages synchronised one by one) the longest steps are now mate rescue and
 pairing (1.6 s), extension (1.2 s), seeding and chaining (0.6 s each).
+
+From 9ae366a to 7d5eaa3, mate rescue and pairing: the sorts that bwa runs on
+long hit lists (the rescue dedup, mark primary, mem_pair) run as parallel rank
+sorts when the keys are distinct, which is when any sort gives bwa's order;
+pairs with 128+ hits run the planning and pairing kernels one warp per pair;
+the striped Smith-Waterman emulation drops redundant saturations. Per group
+(2M ATAC reads / 667k WGS reads) this step went from 1.89 to 0.87 s and from
+0.375 to 0.25 s. The rescue Smith-Waterman is now most of what remains (0.30
+and 0.19 s), three quarters of it in the lazy-F loop that exactness requires.
 
 \*Other jobs shared the CPUs during this run.
 
