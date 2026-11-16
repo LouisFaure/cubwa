@@ -1,7 +1,7 @@
 """Read gzipped FASTQ in the batches of bwa mem, parsed on the GPU.
 
-A host thread inflates each file in large chunks (ISA-L when available, else
-zlib), ahead of the GPU. The GPU finds the lines, splits the records and
+A process of its own inflates each file in large chunks (ISA-L when available,
+else zlib), ahead of the GPU. The GPU finds the lines, splits the records and
 encodes the bases with ``nst_nt4_table`` of bwa (A C G T as 0 to 3, other
 bytes as 4, '-' as 5). Batches are cut where ``bseq_read`` (bwa.c) cuts them:
 once a batch holds at least ``chunk_size`` bases and an even number of reads.
@@ -12,8 +12,7 @@ Only 4-line FASTQ records are read, as written by Illumina software.
 
 from __future__ import annotations
 
-import queue
-import threading
+import contextlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -163,50 +162,103 @@ class _Records:
         return _Records(cp.concatenate([self.data, other.data]), *cols)
 
 
-def _open(path: str | Path):
-    path = str(path)
-    if path.endswith(".gz"):
+class _Inflater:
+    """Inflated chunks of a file, from a process (``_inflate.py``) that runs ahead of the GPU.
+
+    The chunks land in slots of a shared file (in /dev/shm) that is page-locked for CUDA, so they
+    reach the GPU at full speed. :meth:`start` launches the process; iterating
+    uploads each chunk to the GPU.
+    """
+
+    def __init__(self, path: str | Path, chunk_bytes: int, n_slots: int = 4):
+        self.path, self.chunk_bytes, self.n_slots = str(path), chunk_bytes, n_slots
+        self.proc = None
+
+    def __del__(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+
+    def start(self) -> _Inflater:
+        import mmap
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        if self.proc is not None:
+            return self
+        if not Path(self.path).is_file():
+            raise FileNotFoundError(self.path)
+        size = self.n_slots * self.chunk_bytes
+        shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
+        with tempfile.TemporaryFile(dir=shm) as f:  # unlinked: gone once both processes close it
+            fd = f.fileno()
+            os.ftruncate(fd, size)
+            self.mm = mmap.mmap(fd, size)
+            script = str(Path(__file__).with_name("_inflate.py"))
+            args = [sys.executable, script, self.path, str(fd), str(self.n_slots), str(self.chunk_bytes)]
+            self.proc = subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(fd,), text=True
+            )
+        self.host = np.frombuffer(self.mm, np.uint8)
+        self.pinned = False
+        return self
+
+    def _pin(self) -> None:
+        import cupy as cp
+
         try:
-            from isal import igzip
+            cp.cuda.runtime.hostRegister(self.host.ctypes.data, self.host.size, 0)
+            self.pinned = True
+        except cp.cuda.runtime.CUDARuntimeError:
+            pass
 
-            return igzip.open(path, "rb")
-        except ImportError:
-            import gzip
+    def __iter__(self) -> Iterator:
+        import cupy as cp
 
-            return gzip.open(path, "rb")
-    return open(path, "rb")
-
-
-def _inflated_chunks(path: str | Path, chunk_bytes: int, depth: int = 3) -> Iterator[bytes]:
-    """Inflated chunks of a file, read by a host thread ahead of the consumer."""
-    q: queue.Queue = queue.Queue(maxsize=depth)
-
-    def work():
+        self.start()
+        self._pin()
         try:
-            with _open(path) as f:
-                while True:
-                    b = f.read(chunk_bytes)
-                    q.put(b)
-                    if not b:
-                        return
-        except BaseException as e:  # noqa: BLE001 - re-raised in the consumer
-            q.put(e)
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    self.proc.wait()
+                    raise RuntimeError(f"reading {self.path} failed:\n{self.proc.stderr.read()}")
+                slot, n = (int(x) for x in line.split())
+                if slot < 0:
+                    return
+                o = slot * self.chunk_bytes
+                d = cp.empty(n, cp.uint8)
+                d.data.copy_from_host(self.host[o:].ctypes.data, n)
+                with contextlib.suppress(BrokenPipeError):  # raised once the process is done: no matter
+                    self.proc.stdin.write(f"{slot}\n")
+                    self.proc.stdin.flush()
+                yield d
+        finally:
+            self.close()
 
-    threading.Thread(target=work, daemon=True).start()
-    while True:
-        b = q.get()
-        if isinstance(b, BaseException):
-            raise b
-        if not b:
+    def close(self) -> None:
+        import cupy as cp
+
+        if self.proc is None:
             return
-        yield b
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for f in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            with contextlib.suppress(BrokenPipeError):
+                f.close()
+        self.proc = None
+        if self.pinned:
+            cp.cuda.runtime.hostUnregister(self.host.ctypes.data)
+        del self.host
+        self.mm.close()
 
 
-def _parse(buf: bytes):
-    """Parse the whole records of buf on the GPU; return them and the bytes after them."""
+def _parse(d):
+    """Parse the whole records of d (cupy uint8) on the GPU; return them and the bytes after them."""
     import cupy as cp
 
-    d = cp.asarray(np.frombuffer(buf, dtype=np.uint8))
     nl = cp.flatnonzero(d == 10)
     n = int(nl.shape[0]) // 4
     end = int(nl[4 * n - 1]) + 1 if n else 0
@@ -225,19 +277,29 @@ def _parse(buf: bytes):
     start = cp.zeros(n, cp.int64)
     if n > 1:
         start[1:] = nl[3 : 4 * (n - 1) : 4] + 1
-    return _Records(d[:end], start, name_off, name_len, seq_off, seq_len, qual_off), buf[end:]
+    return _Records(d[:end], start, name_off, name_len, seq_off, seq_len, qual_off), d[end:]
 
 
-def _records(path: str | Path, chunk_bytes: int) -> Iterator[_Records]:
-    tail = b""
-    for chunk in _inflated_chunks(path, chunk_bytes):
-        recs, tail = _parse(tail + chunk)
+def _blank(d) -> bool:
+    import cupy as cp
+
+    return not bool(cp.any((d != 32) & ((d < 9) | (d > 13)))) if d.size else True
+
+
+def _records(source: _Inflater) -> Iterator[_Records]:
+    import cupy as cp
+
+    tail = cp.empty(0, cp.uint8)
+    for chunk in source:
+        recs, tail = _parse(cp.concatenate([tail, chunk]) if tail.size else chunk)
         if len(recs):
             yield recs
-    if tail.strip():
-        recs, rest = _parse(tail if tail.endswith(b"\n") else tail + b"\n")
-        if rest.strip():
-            raise ValueError(f"{path} ends in an incomplete FASTQ record")
+    if not _blank(tail):
+        if int(tail[-1]) != 10:
+            tail = cp.concatenate([tail, cp.full(1, 10, cp.uint8)])
+        recs, rest = _parse(tail)
+        if not _blank(rest):
+            raise ValueError(f"{source.path} ends in an incomplete FASTQ record")
         yield recs
 
 
@@ -277,13 +339,22 @@ def _cut(sizes, chunk_size: int, pairs: bool, final: bool) -> int | None:
 
 
 def read_batches(
-    path: str | Path, path2: str | Path | None = None, chunk_size: int = 10_000_000, chunk_bytes: int = CHUNK_BYTES
+    path: str | Path,
+    path2: str | Path | None = None,
+    chunk_size: int = 10_000_000,
+    chunk_bytes: int = CHUNK_BYTES,
+    sources: list[_Inflater] | None = None,
 ) -> Iterator[ReadBatch]:
-    """Yield the batches of bwa mem from one FASTQ file, or two for pairs."""
+    """Yield the batches of bwa mem from one FASTQ file, or two for pairs.
+
+    ``sources``: the readers of the files, already started (see :func:`read_groups`).
+    """
     import cupy as cp
 
     table = cp.asarray(NT4)
-    streams = [_records(path, chunk_bytes)] + ([_records(path2, chunk_bytes)] if path2 else [])
+    if sources is None:
+        sources = [_Inflater(p, chunk_bytes) for p in ([path, path2] if path2 else [path])]
+    streams = [_records(src) for src in sources]
     pending = [_Records.empty() for _ in streams]
     done = [False] * len(streams)
     first_id = 0
@@ -358,10 +429,17 @@ def read_groups(
     """Yield bwa batches grouped to about ``group_bases`` bases, to fill the GPU.
 
     The per-read stages run on a whole group; ``bwa_batches`` keeps the bwa
-    batches apart for the stages that work per bwa batch (insert sizes).
+    batches apart for the stages that work per bwa batch (insert sizes). The
+    files start to be inflated when this is called, before the first group is
+    asked for.
     """
+    sources = [_Inflater(p, chunk_bytes).start() for p in ([path, path2] if path2 else [path])]
+    return _groups(read_batches(path, path2, chunk_size, chunk_bytes, sources), group_bases)
+
+
+def _groups(batches: Iterator[ReadBatch], group_bases: int) -> Iterator[ReadBatch]:
     group, size = [], 0
-    for b in read_batches(path, path2, chunk_size, chunk_bytes):
+    for b in batches:
         group.append(b)
         size += int(b.codes.shape[0])
         if size >= group_bases:

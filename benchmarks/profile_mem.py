@@ -33,7 +33,7 @@ def main():
     p.add_argument("-K", type=int, default=10_000_000)
     p.add_argument("--group", type=int, default=100_000_000)
     a = p.parse_args()
-    from cubam.bgzf import BgzfWriter
+    from cubwa.bamout import BamWriter
 
     opt = MemOptions(chunk_size=a.K)
     pool = cp.get_default_memory_pool()
@@ -52,7 +52,7 @@ def main():
 
     index = step("index", BwaIndex.load, a.index)
     groups = read_groups(a.r1, a.r2, chunk_size=opt.chunk_size, group_bases=a.group)
-    with BgzfWriter(a.out, level=2) as w:
+    with BamWriter(a.out, level=2) as w:  # compresses in a thread: "bgzf" is the time to queue
         w.write(bam_header(index, sam_header(index)))
         while True:
             b = step("read", next, groups, None)
