@@ -10,6 +10,7 @@ paired MAPQ, and the records, as jobs for :func:`cubwa.output.reg2aln`.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -30,7 +31,8 @@ FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
 PRESORT_MIN, PRESORT_MAX = 64, 8192  # lists whose mark_primary sort runs one warp per read
 PRESORT_PART = 2_000_000  # regions presorted per launch (scratch: 114 bytes each)
 PAIR_WARP_MIN = 8  # pairs with this many hits run pe_pair one warp each
-MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
+WARPS_PER_SM = 16  # warps of the warp kernels; each loops over its items with its own scratch
+PART_REGIONS = 8_000_000  # regions paired at a time (pairs apart): rescue and pairing take ~400 bytes each
 
 
 def _pes_of(isize: np.ndarray) -> tuple:
@@ -108,16 +110,17 @@ def _regrow(rr: ReadRegions, room) -> tuple[ReadRegions, object]:
     """The regions with room[r] more slots for read r (the hits rescue may add)."""
     import cupy as cp
 
-    count = rr.count.astype(cp.int64)
-    cap = count + room
-    start = cp.zeros(cap.shape[0] + 1, cp.int64)
+    cap = rr.count.astype(cp.int64) + room
+    n = int(cap.shape[0])
+    start = cp.zeros(n + 1, cp.int64)
     cp.cumsum(cap, out=start[1:])
     regs = cp.zeros(int(start[-1]), dtype=REG_DTYPE)
-    owner = cp.repeat(cp.arange(cap.shape[0], dtype=cp.int64), count)
-    first = cp.zeros(cap.shape[0] + 1, cp.int64)
-    cp.cumsum(count, out=first[1:])
-    k = cp.arange(int(first[-1]), dtype=cp.int64) - first[:-1][owner]
-    regs[start[:-1][owner] + k] = rr.regs[rr.start[:-1][owner] + k]
+    if n:  # one warp per read copies its regions, as words (no gathered copy of them on the way)
+        _kernels.kernel("copy_regions", 64)(
+            ((n * 32 + THREADS - 1) // THREADS,),
+            (THREADS,),
+            (np.int64(n), rr.start, rr.count, rr.regs, start, regs, np.int32(REG_DTYPE.itemsize // 8)),
+        )
     return ReadRegions(regs=regs, start=start, count=rr.count.copy()), cap.astype(cp.int32)
 
 
@@ -135,6 +138,8 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
     n_pairs = n_reads // 2
     mat, iopt, ioo, foo, coef_fac, ipe, ctg_off, ctg_len = consts
     max_len = _kernels.len_bucket(int(batch.lengths.max()))
+    n_sm, smem_sm, smem_block = _kernels.device_limits()
+    max_warps = n_sm * WARPS_PER_SM
     plan_args = (
         rr0.start, rr0.count, rr0.regs, batch.lengths, pes_gpu, pair_batch_gpu,
         np.int64(index.l_pac), ctg_off, ctg_len, np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
@@ -186,7 +191,7 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
     rest = cp.flatnonzero(res["status"][:n_sw] != 0).astype(cp.int32)
     if rest.size:  # 16-bit scores, or more rows above minsc than the thread code keeps
         per_warp = (8 * ref_cap + ref_cap + 16 + seqbuf + 15) // 16 * 16
-        n_warps = max(2, min(MAX_WARPS, int(rest.size) + int(rest.size) % 2))
+        n_warps = max(2, min(max_warps, int(rest.size) + int(rest.size) % 2))
         _kernels.kernel("sw_jobs_warp", max_len)(
             (n_warps // 2,),
             (64,),
@@ -205,18 +210,20 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
         o = cp.argsort(-room)  # the largest lists first: they take longest
         listed, room = listed[o], room[o].get()
         fn = _kernels.kernel("pe_rescue_warp", max_len)
+        # the buckets that fit the shared memory of a block on this GPU; longer lists go to pe_rescue
+        buckets = [x for x in RESCUE_BUCKETS if x * RESCUE_BYTES <= smem_block] or [0]
         # first pair with room <= each bucket (room decreases along the list)
-        bounds = [int(np.searchsorted(-room, -x, side="left")) for x in RESCUE_BUCKETS]
+        bounds = [int(np.searchsorted(-room, -x, side="left")) for x in buckets]
         end = len(room)
         # the buckets run side by side, each on its own stream (buffers allocated on this one first)
         launches = []
-        for s_cap, start in zip(RESCUE_BUCKETS, bounds, strict=True):
+        for s_cap, start in zip(buckets, bounds, strict=True):
             part, end = listed[start:end], start
             if not part.size:
                 continue
             smem = s_cap * RESCUE_BYTES
-            per_sm = max(1, min(32, (164 << 10) // (smem + 1024)))  # 164 KiB of shared memory per SM
-            n_blocks = min(int(part.size), 108 * per_sm)
+            per_sm = max(1, min(32, smem_sm // (smem + 1024)))  # 1 KiB reserved per block
+            n_blocks = min(int(part.size), n_sm * per_sm)
             head = cp.zeros(1, cp.int32)
             scratch = cp.empty(n_blocks * s_cap * REG_DTYPE.itemsize, cp.uint8)
             launches.append((s_cap, part, n_blocks, smem, head, scratch))
@@ -270,7 +277,7 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
         pair_cap = int((cap.reshape(-1, 2).sum(axis=1)).max())
         per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * pair_cap + 64
         per_warp = (per_warp + 15) // 16 * 16
-        n_warps = max(2, min(MAX_WARPS, int(pairs.size) + int(pairs.size) % 2))
+        n_warps = max(2, min(max_warps, int(pairs.size) + int(pairs.size) % 2))
         _kernels.kernel("pe_rescue", max_len)(
             (n_warps // 2,),
             (64,),
@@ -293,10 +300,51 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
 
 
 def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOptions | None = None) -> Jobs:
-    """mem_sam_pe for every pair of a group: the jobs of each read, its mate-info job last."""
+    """mem_sam_pe for every pair of a group: the jobs of each read, its mate-info job last.
+
+    The pairs go in parts of about PART_REGIONS regions, which bounds the scratch whatever the size of the
+    group (pes holds the insert sizes of whole bwa batches, estimated before).
+    """
     import cupy as cp
 
     opt = opt or MemOptions()
+    n_pairs = len(batch) // 2
+    regions = cp.zeros(n_pairs + 1, cp.int64)
+    cp.cumsum(rr.count.reshape(-1, 2).sum(axis=1, dtype=cp.int64), out=regions[1:])
+    regions = regions.get()
+    if regions[-1] <= PART_REGIONS:
+        return _pe_part(index, batch, rr, pes, pair_batch, opt)
+    cuts = np.searchsorted(regions, np.arange(PART_REGIONS, int(regions[-1]), PART_REGIONS), side="right") - 1
+    cuts = sorted({0, n_pairs, *(int(c) for c in cuts)})
+    jobs, start, n_rec = [], [], []
+    n_jobs = 0
+    for p0, p1 in zip(cuts[:-1], cuts[1:], strict=True):
+        lo, hi = 2 * p0, 2 * p1
+        sub = replace(
+            batch,
+            offsets=batch.offsets[lo:hi],
+            lengths=batch.lengths[lo:hi],
+            name_offsets=batch.name_offsets[lo:hi],
+            name_lengths=batch.name_lengths[lo:hi],
+            first_id=batch.first_id + lo,
+            bwa_batches=None,
+        )
+        part = _pe_part(
+            index, sub, ReadRegions(rr.regs, rr.start[lo : hi + 1], rr.count[lo:hi]), pes, pair_batch[p0:p1], opt
+        )
+        part.jobs["read"] += lo
+        jobs.append(part.jobs)
+        start.append(part.start[:-1] + n_jobs)
+        n_rec.append(part.n_rec)
+        n_jobs += int(part.jobs.shape[0])
+        del part
+    start.append(cp.asarray([n_jobs], cp.int64))
+    return Jobs(cp.concatenate(jobs), cp.concatenate(start), cp.concatenate(n_rec))
+
+
+def _pe_part(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOptions) -> Jobs:
+    import cupy as cp
+
     n_reads = len(batch)
     n_pairs = n_reads // 2
     max_len = _kernels.len_bucket(int(batch.lengths.max()) if n_reads else 1)
@@ -359,5 +407,6 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
                 _kernels.kernel(name, max_len)(
                     ((m + per_block - 1) // per_block,), (THREADS,), (np.int32(m), *args, plist)
                 )
+        del args  # it holds the regions and the scratch
     del rr, scratch
     return _compact(jobs, jroom[:-1], n_jobs, n_rec)

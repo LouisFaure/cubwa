@@ -67,9 +67,9 @@ def cubwa_chains(index, fq: Path, flt: bool = False) -> np.ndarray:
     return np.concatenate(rows)
 
 
-@pytest.fixture(scope="module")
-def index():
-    return BwaIndex.load(DATA / "ref.fa")
+@pytest.fixture(scope="module", params=[False, True], ids=["compact", "wide"])
+def index(request):
+    return BwaIndex.load(DATA / "ref.fa", wide=request.param)
 
 
 @pytest.mark.parametrize("fq", ["sim_R1.fq.gz", "sim_R2.fq.gz"])
@@ -88,3 +88,13 @@ def test_filtered_chains_match_bwa(index, fq):
     assert got.shape == want.shape, (got.shape, want.shape)
     bad = np.flatnonzero((got != want).any(axis=1))
     assert bad.size == 0, f"{bad.size} rows differ; first at {bad[0]}: got {got[bad[0]]}, bwa {want[bad[0]]}"
+
+
+def test_chains_in_parts(index, monkeypatch):
+    """Chaining a batch in parts of a few hundred hits gives the same chains."""
+    from cubwa import chain
+
+    want = cubwa_chains(index, DATA / "sim_R1.fq.gz")
+    monkeypatch.setattr(chain, "PART_HITS", 300)
+    got = cubwa_chains(index, DATA / "sim_R1.fq.gz")
+    assert np.array_equal(got, want)

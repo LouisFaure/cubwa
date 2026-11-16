@@ -36,12 +36,18 @@ def test_single_end_matches_bwa(tmp_path, monkeypatch, small_slots):
     assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
 
 
-@pytest.mark.parametrize("slow_rescue", [False, True], ids=["replay", "pe_rescue"])
-def test_paired_end_matches_bwa(tmp_path, monkeypatch, slow_rescue):
-    """Also with every pair rescued by the fallback kernel (pe_rescue) instead of the replay."""
-    from cubwa import pe
+@pytest.mark.parametrize(
+    "slow_rescue, parts", [(False, False), (True, False), (False, True)], ids=["replay", "pe_rescue", "parts"]
+)
+def test_paired_end_matches_bwa(tmp_path, monkeypatch, slow_rescue, parts):
+    """Also with every pair rescued by the fallback kernel (pe_rescue) instead of the replay, and with chaining
+    and pairing in parts of a few thousand hits and regions."""
+    from cubwa import chain, pe
 
     monkeypatch.setattr(pe, "FORCE_REDO", slow_rescue)
+    if parts:
+        monkeypatch.setattr(chain, "PART_HITS", 5000)
+        monkeypatch.setattr(pe, "PART_REGIONS", 2000)
     bam = tmp_path / "pe.bam"
     mem(DATA / "ref.fa", DATA / "sim_R1.fq.gz", bam, r2=DATA / "sim_R2.fq.gz")
     got, want = records(bam), records(DATA / "bwa_pe.sam")

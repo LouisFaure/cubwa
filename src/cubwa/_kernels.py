@@ -34,16 +34,36 @@ __device__ __forceinline__ int count_base(u32 w, int c) {
     return __popc(y);
 }
 
-// One 128-symbol block of the BWT: the counts before it, then 8 words of 16 symbols
-struct Block { uint4 q[4]; };
+// One 128-symbol block of the BWT: the counts of A, C, G, T before it, then 8 words of 16 symbols. bwa writes
+// the counts as 64-bit words (16 words a block); cubwa.index keeps their low halves (12 words, 48 bytes) when every
+// count fits in 32 bits, and the kernels are built with CUBWA_WIDE_INDEX otherwise.
+#ifdef CUBWA_WIDE_INDEX
+#define BLOCK_Q 4
+#define BLOCK_C 2
+__device__ __forceinline__ u64 block_count(const uint4* q, int c) {
+    const uint4& h = q[c >> 1];
+    return (c & 1) ? ((u64)h.w << 32 | h.z) : ((u64)h.y << 32 | h.x);
+}
+#else
+#define BLOCK_Q 3
+#define BLOCK_C 1
+__device__ __forceinline__ u64 block_count(const uint4* q, int c) {
+    return c == 0 ? q[0].x : c == 1 ? q[0].y : c == 2 ? q[0].z : q[0].w;
+}
+#endif
+struct Block { uint4 q[BLOCK_Q]; };
+
+__device__ __forceinline__ const uint4* block_at(const u32* bwt, u64 k) {
+    return (const uint4*)(bwt + (k >> 7) * (4 * BLOCK_Q));
+}
 
 __device__ __forceinline__ void load_block(const Fm& fm, u64 k, Block& b) {
-    const uint4* p = (const uint4*)(fm.bwt + ((k >> 7) << 4));
-    for (int i = 0; i < 4; ++i) b.q[i] = __ldg(p + i);
+    const uint4* p = block_at(fm.bwt, k);
+    for (int i = 0; i < BLOCK_Q; ++i) b.q[i] = __ldg(p + i);
 }
 
 __device__ __forceinline__ u32 word(const Block& b, int i) {  // word i of the 8 BWT words
-    const uint4& v = b.q[2 + (i >> 2)];
+    const uint4& v = b.q[BLOCK_C + (i >> 2)];
     int j = i & 3;
     return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
 }
@@ -51,7 +71,6 @@ __device__ __forceinline__ u32 word(const Block& b, int i) {  // word i of the 8
 // bwt_occ4 from a loaded block: occurrences of A, C, G, T in bwt[0, k], k already shifted for the primary.
 // Per word, the high and the low bits of the 16 symbols: T has both, G the high one, C the low one.
 __device__ __forceinline__ void occ4_block(const Block& b, u64 k, u64 cnt[4]) {
-    const u64* c0 = (const u64*)&b.q[0];
     int nt = 0, nhi = 0, nlo = 0;
     int last = (int)((k >> 4) & 7);
 #pragma unroll
@@ -64,7 +83,8 @@ __device__ __forceinline__ void occ4_block(const Block& b, u64 k, u64 cnt[4]) {
     }
     int n1 = nlo - nt, n2 = nhi - nt;
     int n0 = 16 * (last + 1) - n1 - n2 - nt - (int)(~k & 15);  // the masked symbols count as A
-    cnt[0] = c0[0] + n0; cnt[1] = c0[1] + n1; cnt[2] = c0[2] + n2; cnt[3] = c0[3] + nt;
+    cnt[0] = block_count(b.q, 0) + n0; cnt[1] = block_count(b.q, 1) + n1;
+    cnt[2] = block_count(b.q, 2) + n2; cnt[3] = block_count(b.q, 3) + nt;
 }
 
 // bwt_occ4 at k and at l, with both blocks requested before either is counted
@@ -537,11 +557,22 @@ __device__ __forceinline__ u32 uint4_at(const uint4& v, int j) {
     return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
 }
 
+// Sampled SA value i. bwa keeps 64-bit values with sa[0] = -1; cubwa.index keeps their low 32 bits in sa and
+// bit 32 in sa_hi (one bit per value), when the BWT is shorter than 2^33.
+__device__ __forceinline__ u64 sa_value(const void* sa, const u32* sa_hi, u64 i) {
+#ifdef CUBWA_WIDE_INDEX
+    return __ldg((const u64*)sa + i);
+#else
+    if (i == 0) return (u64)-1;
+    return (u64)__ldg((const u32*)sa + i) | (u64)(__ldg(sa_hi + (i >> 5)) >> (i & 31) & 1) << 32;
+#endif
+}
+
 // bwt_sa: the reference position of SA row k, walking to the nearest sampled row (sa_shift: log2 of the
 // interval), with the block of each step in registers: the symbol, its count before the block and its count in
 // the block all come from one load of the block
-__device__ u64 bwt_sa_reg(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const u64* sa, int sa_shift,
-                          u64 k) {
+__device__ u64 bwt_sa_reg(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const void* sa,
+                          const u32* sa_hi, int sa_shift, u64 k) {
     u64 s = 0, mask = ((u64)1 << sa_shift) - 1;
     while (k & mask) {
         ++s;
@@ -550,8 +581,11 @@ __device__ u64 bwt_sa_reg(const u32* bwt, u64 primary, const u64* L2, u64 seq_le
             continue;
         }
         u64 x = k - (k > primary);
-        const uint4* p = (const uint4*)(bwt + ((x >> 7) << 4));
-        uint4 q0 = __ldg(p), q1 = __ldg(p + 1), q2 = __ldg(p + 2), q3 = __ldg(p + 3);
+        const uint4* p = block_at(bwt, x);
+        uint4 q[BLOCK_Q];
+#pragma unroll
+        for (int i = 0; i < BLOCK_Q; ++i) q[i] = __ldg(p + i);
+        const uint4 &q2 = q[BLOCK_C], &q3 = q[BLOCK_C + 1];
         int last = (int)((x >> 4) & 7), sh = (int)((~x & 15) << 1);
         int c = (int)((uint4_at(last < 4 ? q2 : q3, last & 3) >> sh) & 3);
         u64 occ;
@@ -567,12 +601,11 @@ __device__ u64 bwt_sa_reg(const u32* bwt, u64 primary, const u64* L2, u64 seq_le
                 n += count_base(w, c);
             }
             if (c == 0) n -= (int)(~x & 15);
-            const uint4& h = c < 2 ? q0 : q1;
-            occ = ((c & 1) ? ((u64)h.w << 32 | h.z) : ((u64)h.y << 32 | h.x)) + n;
+            occ = block_count(q, c) + n;
         }
         k = L2[c] + occ;
     }
-    return s + sa[k >> sa_shift];
+    return s + sa_value(sa, sa_hi, k >> sa_shift);
 }
 
 // bns_pos2rid: the contig holding forward position pos_f
@@ -602,13 +635,28 @@ __device__ int intv2rid(const long long* offsets, int n_seqs, long long l_pac, l
     return rid_b == rid_e ? rid_b : -1;
 }
 
+// The regions of read r (count[r] of them, words of 8 bytes each) from src at old_start[r] to dst at start[r],
+// one warp per read
+extern "C" __global__ void copy_regions(long long n, const long long* old_start, const int* count,
+                                        const u64* src, const long long* start, u64* dst, int words) {
+    long long r = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (r >= n) return;
+    long long m = (long long)count[r] * words;
+    const u64* s = src + old_start[r] * words;
+    u64* d = dst + start[r] * words;
+    for (long long k = lane; k < m; k += 32) d[k] = s[k];
+}
+
 // The position and contig of each hit: SA row sa_row[h], seed length len[h]
-extern "C" __global__ void locate_hits(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const u64* sa,
-                                       u64 sa_intv, const long long* offsets, int n_seqs, long long l_pac,
-                                       const u64* sa_row, const int* len, long long n, long long* rbeg, int* rid) {
+extern "C" __global__ void locate_hits(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const void* sa,
+                                       const u32* sa_hi, u64 sa_intv, const long long* offsets, int n_seqs,
+                                       long long l_pac, const u64* sa_row, const int* len, long long n,
+                                       long long* rbeg, int* rid) {
     long long h = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= n) return;
-    long long p = (long long)bwt_sa_reg(bwt, primary, L2, seq_len, sa, __ffsll((long long)sa_intv) - 1, sa_row[h]);
+    int sa_shift = __ffsll((long long)sa_intv) - 1;
+    long long p = (long long)bwt_sa_reg(bwt, primary, L2, seq_len, sa, sa_hi, sa_shift, sa_row[h]);
     rbeg[h] = p;
     rid[h] = intv2rid(offsets, n_seqs, l_pac, p, p + len[h]);
 }
@@ -1368,7 +1416,7 @@ extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
                                          unsigned long long* srt_all, const long long* rstart, long long* o_rb,
                                          long long* o_re, int* o_qb, int* o_qe, int* o_rid, int* o_score,
                                          int* o_truesc, int* o_w, int* o_seedcov, int* o_seedlen0, int* o_chain,
-                                         float* o_frac_rep, int* n_reg, int ref_cap) {
+                                         float* o_frac_rep, int* n_reg, int ref_cap, const int* order) {
     extern __shared__ __align__(16) unsigned char shared_all[];
     // this warp's shared memory: reference rows, the DP row (eh), the query
     unsigned char* base = shared_all + (threadIdx.x >> 5) * (ref_cap + 8 * (MAX_LEN + 1) + 4 * MAX_LEN + 16);
@@ -1380,7 +1428,7 @@ extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
     long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (gw >= n_reads) return;  // whole warps
-    int r = (int)gw;
+    int r = order[gw];
     Opt o;
     for (int i = 0; i < 30; ++i) o.mat[i] = i < 25 ? mat[i] : 0;
     o.a = iopt[0]; o.o_del = iopt[1]; o.e_del = iopt[2]; o.o_ins = iopt[3]; o.e_ins = iopt[4];
@@ -4720,16 +4768,30 @@ extern "C" __global__ void pe_pair_warp(int n_pairs, long long first_pair, const
 
 
 @cache
-def module(max_len: int):
-    """The kernels compiled for reads up to ``max_len`` bases."""
+def module(max_len: int, wide: bool = False):
+    """The kernels compiled for reads up to ``max_len`` bases.
+
+    wide: for an index kept in bwa's layout, 64-bit occurrence counts and SA values (see :class:`cubwa.index.BwaIndex`).
+    """
     import cupy as cp
 
     extra = ("-DCUBWA_STATS",) if os.environ.get("CUBWA_STATS") else ()
+    if wide:
+        extra += ("-DCUBWA_WIDE_INDEX",)
     return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DMAX_LEN={max_len}", *extra))
 
 
-def kernel(name: str, max_len: int):
-    return module(max_len).get_function(name)
+@cache
+def device_limits() -> tuple[int, int, int]:
+    """Of the current GPU: its SMs, the shared memory of an SM, and the most a block can take (opt-in)."""
+    import cupy as cp
+
+    a = cp.cuda.Device().attributes
+    return a["MultiProcessorCount"], a["MaxSharedMemoryPerMultiprocessor"], a["MaxSharedMemoryPerBlockOptin"]
+
+
+def kernel(name: str, max_len: int, wide: bool = False):
+    return module(max_len, wide).get_function(name)
 
 
 def len_bucket(n: int) -> int:

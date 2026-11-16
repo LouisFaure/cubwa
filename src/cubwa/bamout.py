@@ -125,6 +125,10 @@ class BamWriter:
     waits for the work that made them on the caller's stream, then compresses
     and writes them in order. :meth:`close` writes the rest and the EOF block,
     and raises what failed in the thread.
+
+    :meth:`write` first waits until the bytes written before are compressed:
+    the GPU holds those of two groups at most (one compressed while the next
+    is aligned), not one more waiting in the queue.
     """
 
     def __init__(self, path: str | Path, level: int = 2):
@@ -149,6 +153,9 @@ class BamWriter:
             data = cp.asarray(np.frombuffer(bytes(data), np.uint8))
         if data.size:
             ev = cp.cuda.get_current_stream().record()
+            self._q.join()
+            if self._err is not None:
+                raise self._err
             self._q.put((data, ev))
 
     def _run(self) -> None:
@@ -157,18 +164,21 @@ class BamWriter:
             with self._stream:
                 while True:
                     item = self._q.get()
-                    if item is None:
-                        break
-                    data, ev = item
-                    self._stream.wait_event(ev)
-                    self._feed(data)
-                    del data, ev
-                if self._pend is not None:
-                    self._out(bgzf_blocks(self._pend, self.level))
+                    try:
+                        if item is None:
+                            if self._pend is not None:
+                                self._out(bgzf_blocks(self._pend, self.level))
+                            break
+                        self._stream.wait_event(item[1])
+                        self._feed(item[0])
+                        item = ()  # the bytes can go now, not when the next ones come
+                    finally:
+                        self._q.task_done()
         except BaseException as e:  # noqa: BLE001 - raised in the caller
             self._err = e
             while item is not None:  # take what the caller still queues, up to close()
                 item = self._q.get()
+                self._q.task_done()
 
     def _feed(self, data) -> None:
         import cupy as cp

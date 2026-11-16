@@ -110,7 +110,8 @@ def dedup_regions(index: BwaIndex, codes, offsets, lengths, rr: ReadRegions, opt
     alt = cp.asarray([c.is_alt for c in index.contigs], dtype=cp.uint8)
     mat = cp.asarray(score_matrix(opt.a, opt.b))
     iopt = _iopt(opt)
-    caps = DEDUP_WARP_CAPS
+    # the buckets that fit the shared memory of a block on this GPU; longer lists stay with dedup_regions
+    caps = tuple(c for c in DEDUP_WARP_CAPS if c * 45 <= _kernels.device_limits()[2]) or (0,)
     bucket = cp.searchsorted(cp.asarray(caps, cp.int32), rr.count)  # first cap >= count
     heavy = (rr.count > DEDUP_WARP_MIN) & (bucket < len(caps))
     common = (rr.start, rr.count, rr.regs, index.pac, np.int64(index.l_pac), alt, mat, iopt)

@@ -82,6 +82,8 @@ def extend_chains(index: BwaIndex, codes, offsets, lengths, chains: Chains, opt:
         dtype=cp.int32,
     )
     if n_reads:
+        # the reads with the most seeds first: they run alongside the others instead of after them
+        order = cp.argsort(-seeds_per_read, kind="stable").astype(cp.int32)
         # reference rows per warp: a DP runs at most qlen + band + 1 rows, the band at most 2w
         ref_cap = (max_len + 2 * opt.w + 2 + 15) // 16 * 16
         _kernels.kernel("extend_chains_warp", max_len)(
@@ -122,6 +124,7 @@ def extend_chains(index: BwaIndex, codes, offsets, lengths, chains: Chains, opt:
                 frac_rep,
                 n_reg,
                 np.int32(ref_cap),
+                order,
             ),
             shared_mem=THREADS // 32 * (ref_cap + 8 * (max_len + 1) + 4 * max_len + 16),
         )

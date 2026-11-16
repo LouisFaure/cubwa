@@ -22,6 +22,7 @@ from .options import MemOptions
 from .seeds import Intervals
 
 THREADS = 128
+PART_HITS = 24_000_000  # hits chained at a time (reads apart): the scratch takes about 150 bytes a hit
 KB_NODE_BYTES = 8 * 9 + 4 * (2 + 9 + 10) + 4  # KbNode: 9 key positions, n, internal, 9 keys, 10 children, pad
 
 
@@ -105,11 +106,72 @@ def _hits(iv: Intervals, max_occ: int):
 
 
 def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None = None) -> Chains:
-    """mem_chain for every read of a batch, from its SA intervals (:func:`cubwa.seeds.collect_intervals`)."""
+    """mem_chain for every read of a batch, from its SA intervals (:func:`cubwa.seeds.collect_intervals`).
+
+    The reads are chained in parts of about PART_HITS hits, which bounds the scratch whatever the size of the
+    batch (a read with more hits is a part of its own).
+    """
     import cupy as cp
 
     opt = opt or MemOptions()
     lengths = cp.asarray(lengths, dtype=cp.int32)
+    n_reads = int(lengths.shape[0])
+    hits = cp.zeros(len(iv) + 1, cp.int64)
+    cp.cumsum(cp.minimum(iv.x2, opt.max_occ).astype(cp.int64), out=hits[1:])
+    hits = hits[iv.start].get()  # before each read, and in all
+    if hits[-1] <= PART_HITS:
+        return _chain_part(index, iv, lengths, opt)
+    cuts = np.searchsorted(hits, np.arange(PART_HITS, int(hits[-1]), PART_HITS), side="right") - 1
+    cuts = sorted({0, n_reads, *(int(c) for c in cuts)})
+    parts, starts = [], iv.start.get()
+    for r0, r1 in zip(cuts[:-1], cuts[1:], strict=True):
+        i0, i1 = int(starts[r0]), int(starts[r1])
+        sub = Intervals(
+            read=iv.read[i0:i1],
+            qbeg=iv.qbeg[i0:i1],
+            qend=iv.qend[i0:i1],
+            x0=iv.x0[i0:i1],
+            x1=iv.x1[i0:i1],
+            x2=iv.x2[i0:i1],
+            start=iv.start[r0 : r1 + 1] - i0,
+        )
+        parts.append((r0, _chain_part(index, sub, lengths[r0:r1], opt)))
+    return _concat(parts)
+
+
+def _concat(parts) -> Chains:
+    """The chains of consecutive parts of a batch, (first read, chains) each, as one."""
+    import cupy as cp
+
+    n_chains = n_seeds = 0
+    start, seed_start = [], []
+    for _r0, c in parts:
+        start.append(c.start[:-1] + n_chains)
+        seed_start.append(c.seed_start[:-1] + n_seeds)
+        n_chains, n_seeds = n_chains + len(c), n_seeds + int(c.seed_start[-1])
+    start.append(cp.asarray([n_chains], cp.int64))
+    seed_start.append(cp.asarray([n_seeds], cp.int64))
+
+    def cat(name):
+        return cp.concatenate([getattr(c, name) for _r0, c in parts])
+
+    return Chains(
+        read=cp.concatenate([c.read + np.int32(r0) for r0, c in parts]),
+        pos=cat("pos"),
+        rid=cat("rid"),
+        is_alt=cat("is_alt"),
+        frac_rep=cat("frac_rep"),
+        start=cp.concatenate(start),
+        seed_start=cp.concatenate(seed_start),
+        seed_rbeg=cat("seed_rbeg"),
+        seed_qbeg=cat("seed_qbeg"),
+        seed_len=cat("seed_len"),
+    )
+
+
+def _chain_part(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions) -> Chains:
+    import cupy as cp
+
     n_reads = int(lengths.shape[0])
     L2 = cp.asarray(index.L2)
     offsets = cp.asarray([c.offset for c in index.contigs], dtype=cp.int64)
@@ -126,7 +188,7 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
     hrbeg = cp.empty(n_hits, cp.int64)
     hrid = cp.empty(n_hits, cp.int32)
     if n_hits:
-        _kernels.kernel("locate_hits", max_len)(
+        _kernels.kernel("locate_hits", max_len, index.wide)(
             ((n_hits + THREADS - 1) // THREADS,),
             (THREADS,),
             (
@@ -135,6 +197,7 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
                 L2,
                 np.uint64(index.seq_len),
                 index.sa,
+                index.sa_hi if index.sa_hi is not None else np.uint64(0),
                 np.uint64(index.sa_intv),
                 offsets,
                 np.int32(len(index.contigs)),
@@ -146,6 +209,8 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
                 hrid,
             ),
         )
+
+    del sa_row, ioff
 
     # 3. chains: scratch for at most one chain per hit; B-tree nodes hold at least 4 keys, but the root
     hits_per_read = cp.diff(hstart)
@@ -195,6 +260,8 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
         ),
     )
 
+    del nodes, nstart, cfr, clr, cfq, clq, cll  # the B-trees and the chain ends
+
     # chains in bwa's order: chain c of read r (scratch slot hstart[r] + c) goes to start[r] + rank[c]
     start = cp.zeros(n_reads + 1, cp.int64)
     cp.cumsum(n_chains, out=start[1:])
@@ -213,10 +280,13 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
     rid[dest] = crid[slots]
     count[dest] = cn[slots]
 
+    del cpos, crid, cn, slot_used, slots, sread, dest
+
     # seeds: the hits that opened or joined a chain, grouped by chain, in hit order within a chain
     joined = cp.flatnonzero(hit_chain >= 0)
     jread = hread[joined]
     jchain = start[jread] + crank[hstart[jread] + hit_chain[joined]]
+    del hread, jread, hit_chain, crank
     order = cp.argsort(jchain * max(n_hits, 1) + joined)  # by chain, then hit order
     seeds = joined[order]
     seed_start = cp.zeros(total + 1, cp.int64)

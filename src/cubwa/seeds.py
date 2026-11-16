@@ -89,7 +89,8 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
     cnt = cp.zeros(n, dtype=cp.int32)
     n_first = cp.zeros(n, dtype=cp.int32)
     if n:
-        _kernels.kernel("collect_intv", max_len)(grid, (THREADS,), (*args(allr, n, out, FIRST_CAP, cnt), n_first))
+        first = _kernels.kernel("collect_intv", max_len, index.wide)
+        first(grid, (THREADS,), (*args(allr, n, out, FIRST_CAP, cnt), n_first))
     jobs = _kernels.kernel("reseed_jobs", max_len)
     njob = cp.zeros(n, dtype=cp.int32)
     null = np.uint64(0)
@@ -105,7 +106,7 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
     jcount = cp.zeros(nj, dtype=cp.int32)
     if nj:
         jobs(grid, (THREADS,), (*jargs, njob, jstart, job_read, job_k))
-        reseed = _kernels.kernel("reseed_warp", max_len)
+        reseed = _kernels.kernel("reseed_warp", max_len, index.wide)
         lcap = min(LIST_CAP, max_len + 1)
         rsm = WARPS * 2 * lcap * INTV_DTYPE.itemsize
         reseed.max_dynamic_shared_size_bytes = rsm
@@ -138,7 +139,7 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
     rounds = []  # (reads, out, cnt, cap)
     todo = cp.flatnonzero(bad).astype(cp.int32)
     cap = HEAVY_CAP
-    heavy = _kernels.kernel("collect_intv_warp", max_len)
+    heavy = _kernels.kernel("collect_intv_warp", max_len, index.wide)
     heavy.max_dynamic_shared_size_bytes = smem
     while todo.size:
         m = int(todo.size)
