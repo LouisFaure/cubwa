@@ -11,6 +11,33 @@ from pathlib import Path
 
 import numpy as np
 
+CHUNK = 64 << 20  # bytes per read of the index files
+
+
+def _to_gpu(path: str, dst, file_off: int, nbytes: int, dst_off: int = 0) -> None:
+    """Bytes [file_off, file_off + nbytes) of a file into the GPU array dst at byte dst_off.
+
+    The file is read in chunks into pinned buffers by parallel preads (cubam's reader), each chunk copied to
+    the GPU as it comes: no copy of the whole file on the host.
+    """
+    import cupy as cp
+    from cubam.bgzf import _ChunkReader
+
+    reader = _ChunkReader(path, CHUNK)
+    pos = 0
+    try:
+        for slot, n, _eof in reader:
+            lo, hi = max(pos, file_off), min(pos + n, file_off + nbytes)
+            if lo < hi:
+                src = reader.host(slot)[lo - pos : hi - pos]
+                cp.cuda.runtime.memcpy(dst.data.ptr + dst_off + lo - file_off, src.ctypes.data, hi - lo, 1)
+            reader.release(slot)
+            pos += n
+            if pos >= file_off + nbytes:
+                break
+    finally:
+        reader.close()
+
 
 @dataclass
 class Contig:
@@ -47,12 +74,15 @@ class BwaIndex:
         import cupy as cp
 
         prefix = str(prefix)
-        raw = np.fromfile(prefix + ".bwt", dtype=np.uint8)
-        head = raw[:40].view(np.uint64)
+        path = prefix + ".bwt"
+        head = np.fromfile(path, dtype=np.uint64, count=5)
         primary = int(head[0])
         L2 = np.zeros(5, dtype=np.uint64)
         L2[1:] = head[1:5]
-        idx = cls(prefix=prefix, primary=primary, L2=L2, seq_len=int(L2[4]), bwt=cp.asarray(raw[40:].view(np.uint32)))
+        size = Path(path).stat().st_size - 40
+        bwt = cp.empty(size // 4, dtype=cp.uint32)
+        _to_gpu(path, bwt, 40, size)
+        idx = cls(prefix=prefix, primary=primary, L2=L2, seq_len=int(L2[4]), bwt=bwt)
         idx._load_bns()
         if sa:
             idx._load_sa()
@@ -63,20 +93,24 @@ class BwaIndex:
     def _load_sa(self) -> None:
         import cupy as cp
 
-        raw = np.fromfile(self.prefix + ".sa", dtype=np.uint64)
-        if int(raw[0]) != self.primary or int(raw[6]) != self.seq_len:
+        path = self.prefix + ".sa"
+        head = np.fromfile(path, dtype=np.uint64, count=7)
+        if int(head[0]) != self.primary or int(head[6]) != self.seq_len:
             raise ValueError(f"{self.prefix}.sa does not match {self.prefix}.bwt")
-        self.sa_intv = int(raw[5])
+        self.sa_intv = int(head[5])
         n_sa = (self.seq_len + self.sa_intv) // self.sa_intv
-        sa = np.empty(n_sa, dtype=np.uint64)
+        sa = cp.empty(n_sa, dtype=cp.uint64)
         sa[0] = np.uint64(0xFFFFFFFFFFFFFFFF)
-        sa[1:] = raw[7 : 7 + n_sa - 1]
-        self.sa = cp.asarray(sa)
+        _to_gpu(path, sa, 7 * 8, (n_sa - 1) * 8, dst_off=8)
+        self.sa = sa
 
     def _load_pac(self) -> None:
         import cupy as cp
 
-        self.pac = cp.asarray(np.fromfile(self.prefix + ".pac", dtype=np.uint8))
+        path = self.prefix + ".pac"
+        size = Path(path).stat().st_size
+        self.pac = cp.empty(size, dtype=cp.uint8)
+        _to_gpu(path, self.pac, 0, size)
 
     def _load_bns(self) -> None:
         lines = Path(self.prefix + ".ann").read_text().splitlines()

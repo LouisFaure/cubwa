@@ -17,6 +17,15 @@ struct Fm {
     u64 L2[5];
 };
 
+// profiling counters, built with CUBWA_STATS set (see _kernels.module)
+#ifdef CUBWA_STATS
+__device__ unsigned long long cubwa_stats[16];
+#define STAT_ADD(i, v) \
+    do { if ((threadIdx.x & 31) == 0) atomicAdd(&cubwa_stats[i], (unsigned long long)(v)); } while (0)
+#else
+#define STAT_ADD(i, v) do { } while (0)
+#endif
+
 // --------------------------------------------------------------- FM index (bwt.c)
 
 // Count of base c among the 16 2-bit symbols of w
@@ -1044,7 +1053,9 @@ struct Regs {
 // reads of a warp differ in size, and the DP row sat in local memory. Chains of read r:
 // cstart[r] : cstart[r+1]; seeds of chain c: seed_start[c] : seed_start[c+1]. Regions of read r go
 // to slots rstart[r] ... (as many as its seeds at most); n_reg[r] counts them. srt: scratch, one per seed.
-extern "C" __global__ void extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
+// at most 64 registers (blocks of 64 threads, 16 per SM): more warps per SM hide the latency of each DP row
+extern "C" __global__ void __launch_bounds__(64, 16)
+extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
                                          const int* lens, const long long* cstart, const int* crid,
                                          const float* cfrac, const long long* seed_start, const long long* srbeg,
                                          const int* sqbeg, const int* slen, const unsigned char* pac,
@@ -2202,13 +2213,7 @@ extern "C" __global__ void bam_records(int paired, int n_reads, const long long*
 
 struct KswR { int score, te, qe, score2, te2, tb, qb, rows; };
 
-#ifdef CUBWA_STATS
-__device__ unsigned long long cubwa_stats[16];
-#define STAT_ADD(i, v) \
-    do { if ((threadIdx.x & 31) == 0) atomicAdd(&cubwa_stats[i], (unsigned long long)(v)); } while (0)
-#else
-#define STAT_ADD(i, v) do { } while (0)
-#endif
+
 
 struct SwBuf {        // this warp's buffers
     int *H0, *H1, *E, *Hmax;  // [segment * 16 + lane], SW_SLEN segments each
