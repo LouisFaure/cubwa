@@ -20,7 +20,14 @@ def records(path: Path) -> list[str]:
     return out.stdout.splitlines()
 
 
-def test_single_end_matches_bwa(tmp_path):
+@pytest.mark.parametrize("small_slots", [False, True], ids=["slots", "overflow"])
+def test_single_end_matches_bwa(tmp_path, monkeypatch, small_slots):
+    """Also with CIGAR and MD slots so small that most jobs take the overflow pass of reg2aln."""
+    from cubwa import output
+
+    if small_slots:
+        monkeypatch.setattr(output, "CIG_SLOT", 5)
+        monkeypatch.setattr(output, "MD_SLOT", 14)
     bam = tmp_path / "se.bam"
     mem(DATA / "ref.fa", DATA / "sim_R1.fq.gz", bam)
     got, want = records(bam), records(DATA / "bwa_se.sam")
@@ -29,7 +36,12 @@ def test_single_end_matches_bwa(tmp_path):
     assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
 
 
-def test_paired_end_matches_bwa(tmp_path):
+@pytest.mark.parametrize("slow_rescue", [False, True], ids=["replay", "pe_rescue"])
+def test_paired_end_matches_bwa(tmp_path, monkeypatch, slow_rescue):
+    """Also with every pair rescued by the fallback kernel (pe_rescue) instead of the replay."""
+    from cubwa import pe
+
+    monkeypatch.setattr(pe, "FORCE_REDO", slow_rescue)
     bam = tmp_path / "pe.bam"
     mem(DATA / "ref.fa", DATA / "sim_R1.fq.gz", bam, r2=DATA / "sim_R2.fq.gz")
     got, want = records(bam), records(DATA / "bwa_pe.sam")

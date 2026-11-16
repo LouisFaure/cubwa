@@ -26,6 +26,7 @@ THREADS = 64
 # room (regions) of the mate lists of rescue in shared memory, by bucket, and the bytes per region there
 RESCUE_BUCKETS = (64, 256, 1024, 3584)
 RESCUE_BYTES = 8 * 3 + 4 * 4 + 2 * 2 + 1
+FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
 MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
 
 
@@ -100,13 +101,12 @@ def pestat(index: BwaIndex, rr: ReadRegions, bwa_batches, opt: MemOptions | None
     return pes, pair_batch
 
 
-def _regrow(rr: ReadRegions, opt: MemOptions) -> tuple[ReadRegions, object]:
-    """The regions with room per read for mate rescue: 4 hits per rescue call, max_matesw calls per mate."""
+def _regrow(rr: ReadRegions, room) -> tuple[ReadRegions, object]:
+    """The regions with room[r] more slots for read r (the hits rescue may add)."""
     import cupy as cp
 
     count = rr.count.astype(cp.int64)
-    mate = count.reshape(-1, 2)[:, ::-1].reshape(-1)
-    cap = count + 4 * cp.minimum(mate, opt.max_matesw)
+    cap = count + room
     start = cp.zeros(cap.shape[0] + 1, cp.int64)
     cp.cumsum(cap, out=start[1:])
     regs = cp.zeros(int(start[-1]), dtype=REG_DTYPE)
@@ -118,26 +118,12 @@ def _regrow(rr: ReadRegions, opt: MemOptions) -> tuple[ReadRegions, object]:
     return ReadRegions(regs=regs, start=start, count=rr.count.copy()), cap.astype(cp.int32)
 
 
-def _restore(rr: ReadRegions, rr0: ReadRegions, pairs) -> None:
-    """Put back the regions of both reads of these pairs as they were before rescue."""
-    import cupy as cp
-
-    reads = cp.stack([2 * pairs, 2 * pairs + 1], axis=1).reshape(-1).astype(cp.int64)
-    cnt = rr0.count[reads].astype(cp.int64)
-    first = cp.zeros(reads.shape[0] + 1, cp.int64)
-    cp.cumsum(cnt, out=first[1:])
-    owner = cp.repeat(cp.arange(reads.shape[0], dtype=cp.int64), cnt)
-    k = cp.arange(int(first[-1]), dtype=cp.int64) - first[:-1][owner]
-    rr.regs[rr.start[reads][owner] + k] = rr0.regs[rr0.start[reads][owner] + k]
-    rr.count[reads] = rr0.count[reads]
-
-
-def _rescue(
-    index: BwaIndex, batch, rr0: ReadRegions, rr: ReadRegions, cap, pes_gpu, pair_batch_gpu, pes, opt, consts
-) -> None:
+def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, pes, opt, consts) -> ReadRegions:
     """mem_matesw for every pair: the SW jobs of each pair, their alignments, then the rescue replayed on them.
+    Returns the regions after rescue.
 
-    Pairs whose replay needs a job the plan left out are redone by pe_rescue (one warp per pair)."""
+    Each job adds one hit at most, so each read gets room for as many hits as jobs rescue it. Pairs whose
+    replay needs a job the plan left out are redone by pe_rescue (one warp per pair), with bwa's room."""
     import cupy as cp
 
     from . import _sw
@@ -153,12 +139,15 @@ def _rescue(
     )  # fmt: skip
     plan = _kernels.kernel("rescue_plan", max_len)
     n_jobs = cp.zeros(n_pairs, cp.int32)
-    plan(grid, (THREADS,), (*plan_args, n_jobs, np.uint64(0), np.uint64(0)))
+    n_into = cp.zeros(n_reads, cp.int32)
+    plan(grid, (THREADS,), (*plan_args, n_jobs, n_into, np.uint64(0), np.uint64(0)))
+    rr, cap = _regrow(rr0, n_into.astype(cp.int64))
+    del n_into
     jstart = cp.zeros(n_pairs + 1, cp.int64)
     cp.cumsum(n_jobs, out=jstart[1:])
     n_sw = int(jstart[-1])
     jobs = cp.empty(max(n_sw, 1), _sw.SW_JOB_DTYPE)
-    plan(grid, (THREADS,), (*plan_args, n_jobs, jstart, jobs))
+    plan(grid, (THREADS,), (*plan_args, n_jobs, np.uint64(0), jstart, jobs))
     res = cp.zeros(max(n_sw, 1), _sw.SW_OUT_DTYPE)
     res["status"] = 2
     tables = _sw.score_tables(score_matrix(opt.a, opt.b), opt.o_del, opt.e_del, opt.o_ins, opt.e_ins)
@@ -225,9 +214,26 @@ def _rescue(
         if bounds[-1]:  # lists too long for shared memory
             redo[listed[: bounds[-1]]] = 1
     del jobs, res
+    if FORCE_REDO:  # tests: every pair through the slow path
+        redo[:] = 1
     pairs = cp.flatnonzero(redo).astype(cp.int32)
-    if pairs.size:  # the slow path: the whole rescue of these pairs, one warp per pair
-        _restore(rr, rr0, pairs)
+    if pairs.size:  # the slow path: the whole rescue of these pairs, one warp per pair, in a side store
+        reads = cp.stack([2 * pairs, 2 * pairs + 1], axis=1).reshape(-1).astype(cp.int64)
+        count = rr0.count.astype(cp.int64)
+        mate = count.reshape(-1, 2)[:, ::-1].reshape(-1)
+        room = cp.zeros(n_reads, cp.int64)
+        room[reads] = count[reads] + 4 * cp.minimum(mate[reads], opt.max_matesw)  # bwa's room
+        owner = cp.repeat(cp.arange(n_reads, dtype=cp.int64), room)
+        cap = room.astype(cp.int32)
+        side_start = cp.zeros(n_reads + 1, cp.int64)
+        cp.cumsum(room, out=side_start[1:])
+        side = ReadRegions(
+            regs=cp.zeros(int(side_start[-1]), dtype=REG_DTYPE), start=side_start, count=rr0.count.copy()
+        )
+        k = cp.arange(owner.shape[0], dtype=cp.int64) - side_start[:-1][owner]
+        src = k < count[owner]
+        side.regs[side_start[:-1][owner[src]] + k[src]] = rr0.regs[rr0.start[:-1][owner[src]] + k[src]]
+        del owner, k, src
         pair_cap = int((cap.reshape(-1, 2).sum(axis=1)).max())
         per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * pair_cap + 64
         per_warp = (per_warp + 15) // 16 * 16
@@ -236,14 +242,21 @@ def _rescue(
             (n_warps // 2,),
             (64,),
             (
-                np.int32(pairs.size), batch.codes, batch.offsets, batch.lengths, rr.start, rr.count, cap, rr.regs,
+                np.int32(pairs.size), batch.codes, batch.offsets, batch.lengths, side.start, side.count, cap,
+                side.regs,
                 pes_gpu, pair_batch_gpu, index.pac, np.int64(index.l_pac), ctg_off, ctg_len,
                 np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe, np.float32(opt.mask_level_redun),
                 cp.empty(n_warps * per_warp, cp.uint8), np.int64(per_warp), np.int32(ref_cap), err, pairs,
             ),
         )  # fmt: skip
+        # the regions of these reads now live in the side store, after the others
+        base = int(rr.regs.shape[0])
+        rr.regs = cp.concatenate([rr.regs, side.regs])
+        rr.start[reads] = base + side.start[reads]
+        rr.count[reads] = side.count[reads]
     if int(err[0]):
         raise RuntimeError(f"mate rescue ran out of scratch room (code {int(err[0])})")
+    return rr
 
 
 def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOptions | None = None) -> Jobs:
@@ -253,14 +266,7 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     opt = opt or MemOptions()
     n_reads = len(batch)
     n_pairs = n_reads // 2
-    rr0 = rr
-    rr, cap = _regrow(rr, opt)
     max_len = _kernels.len_bucket(int(batch.lengths.max()) if n_reads else 1)
-    jroom = cp.zeros(n_reads + 1, cp.int64)
-    cp.cumsum(cap.astype(cp.int64) + 3, out=jroom[1:])
-    jobs = cp.zeros(int(jroom[-1]), dtype=JOB_DTYPE)
-    n_jobs = cp.zeros(n_reads, cp.int32)
-    n_rec = cp.zeros(n_reads, cp.int32)
     ioo, foo, coef_fac = _out_opt(opt)
     ipe = cp.asarray([opt.pen_unpaired, opt.max_matesw, opt.max_chain_gap, 0], dtype=cp.int32)
     ctg_off = cp.asarray([c.offset for c in index.contigs], dtype=cp.int64)
@@ -269,7 +275,14 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     pes_gpu, pair_batch_gpu = cp.asarray(pes), cp.asarray(pair_batch)
     if n_pairs:
         consts = (mat, iopt, ioo, foo, coef_fac, ipe, ctg_off, ctg_len)
-        _rescue(index, batch, rr0, rr, cap, pes_gpu, pair_batch_gpu, pes, opt, consts)
+        rr = _rescue(index, batch, rr, pes_gpu, pair_batch_gpu, pes, opt, consts)
+    # jobs of a read after rescue: its records and XA entries (one per region at most), two more records, and
+    # the mate-info job
+    jroom = cp.zeros(n_reads + 1, cp.int64)
+    cp.cumsum(rr.count.astype(cp.int64) + 3, out=jroom[1:])
+    jobs = cp.zeros(int(jroom[-1]), dtype=JOB_DTYPE)
+    n_jobs = cp.zeros(n_reads, cp.int32)
+    n_rec = cp.zeros(n_reads, cp.int32)
     # the rest, one thread per pair: scratch for mark primary, XA counts, mem_pair's list
     n_pair_regs = rr.count.reshape(-1, 2).sum(axis=1).astype(cp.int64)
     pair_bytes = (4 * (2 * n_pair_regs + 4) + 16 * n_pair_regs + 15) // 16 * 16
@@ -304,4 +317,5 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
                 n_rec,
             ),
         )
+    del rr, scratch
     return _compact(jobs, jroom[:-1], n_jobs, n_rec)

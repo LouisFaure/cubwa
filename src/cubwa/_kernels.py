@@ -1839,8 +1839,8 @@ __device__ int put_uint(char* s, int n, unsigned v) {  // decimal digits of v at
 // squeezed out, clipping, the contig and position. qbuf and rbuf as job_seqs makes them.
 __device__ void reg2aln_tail(int t, const Job& j, const unsigned char* qbuf, const unsigned char* rbuf, int l_seq,
                              long long l_pac, const long long* ctg_off, int n_ctg, unsigned* cigar, int n_cigar,
-                             char* md, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig, int* a_nm,
-                             int* a_mdlen) {
+                             char* md, long long md_cap, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig,
+                             int* a_nm, int* a_mdlen) {
     int qb = j.qb, qe = j.qe;
     long long rb = j.rb, re = j.re;
     // NM and MD, on the sequences as aligned (reversed on the reverse strand)
@@ -1851,6 +1851,7 @@ __device__ void reg2aln_tail(int t, const Job& j, const unsigned char* qbuf, con
         if (op == 0) {
             for (int i = 0; i < len; ++i) {
                 if (qbuf[x + i] != rbuf[y + i]) {
+                    if (ml + 12 > md_cap) { a_ncig[t] = -1; return; }  // out of room: redone with more
                     ml = put_uint(md, ml, u);
                     md[ml++] = int2base[rbuf[y + i]];
                     ++n_mm; u = 0;
@@ -1859,6 +1860,7 @@ __device__ void reg2aln_tail(int t, const Job& j, const unsigned char* qbuf, con
             x += len; y += len;
         } else if (op == 2) {
             if (k > 0 && k < n_cigar - 1) {
+                if (ml + 12 + len > md_cap) { a_ncig[t] = -1; return; }
                 ml = put_uint(md, ml, u);
                 md[ml++] = '^';
                 for (int i = 0; i < len; ++i) md[ml++] = int2base[rbuf[y + i]];
@@ -1867,6 +1869,7 @@ __device__ void reg2aln_tail(int t, const Job& j, const unsigned char* qbuf, con
             y += len;
         } else if (op == 1) { x += len; n_gap += len; }
     }
+    if (ml + 11 > md_cap) { a_ncig[t] = -1; return; }
     ml = put_uint(md, ml, u);
     int is_rev;
     long long pos = rb < l_pac ? rb : re - 1;
@@ -1906,11 +1909,12 @@ extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsi
                                          const long long* z_start, unsigned char* z_all,
                                          const long long* cig_start, unsigned* cigars, const long long* md_start,
                                          char* mds, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig,
-                                         int* a_nm, int* a_mdlen) {
+                                         int* a_nm, int* a_mdlen, const int* tlist) {
     extern __shared__ __align__(16) unsigned char gdp_all[];
     long long t = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (t >= n_jobs) return;  // whole warps
+    if (tlist) t = tlist[t];
     GDp g = gdp_of(gdp_all + (threadIdx.x >> 5) * GDP_BYTES);
     const Job& j = jobs[t];
     if (j.kind == 2 || j.kind == 4) {
@@ -1924,7 +1928,8 @@ extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsi
     int rlen = (int)(re - rb);
     job_seqs_warp(seqs + off[j.read], qb, l_query, pac, l_pac, rb, rlen, g.q, g.t);
     unsigned* cigar = cigars + cig_start[t];
-    int n_cigar = 0, w_ = w_final[t];
+    long long cig_cap = cig_start[t + 1] - cig_start[t];  // with the 2 clipping operations
+    int n_cigar = 0, w_ = w_final[t], over = 0;
     if (l_query == rlen && w_ == 0) {
         cigar[0] = (unsigned)l_query << 4;
         n_cigar = 1;
@@ -1936,21 +1941,24 @@ extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsi
         if (lane == 0) {
             int i = rlen - 1, k = (i + w + 1 < l_query ? i + w + 1 : l_query) - 1, which = 0;
             while (i >= 0 && k >= 0) {
+                if (n_cigar + 5 > cig_cap) { over = 1; break; }  // out of room: redone with more
                 which = z[(long long)i * n_col + (k - (i > w ? i - w : 0))] >> (which << 1) & 3;
                 if (which == 0) { push_cigar(cigar, &n_cigar, 0, 1); --i; --k; }
                 else if (which == 1) { push_cigar(cigar, &n_cigar, 2, 1); --i; }
                 else { push_cigar(cigar, &n_cigar, 1, 1); --k; }
             }
-            if (i >= 0) push_cigar(cigar, &n_cigar, 2, i + 1);
-            if (k >= 0) push_cigar(cigar, &n_cigar, 1, k + 1);
+            if (!over && i >= 0) push_cigar(cigar, &n_cigar, 2, i + 1);
+            if (!over && k >= 0) push_cigar(cigar, &n_cigar, 1, k + 1);
             for (i = 0; i < n_cigar >> 1; ++i) {
                 unsigned x = cigar[i]; cigar[i] = cigar[n_cigar - 1 - i]; cigar[n_cigar - 1 - i] = x;
             }
         }
     }
-    if (lane == 0)
-        reg2aln_tail((int)t, j, g.q, g.t, l_seq, l_pac, ctg_off, n_ctg, cigar, n_cigar, mds + md_start[t], a_rid,
-                     a_pos, a_rev, a_ncig, a_nm, a_mdlen);
+    if (lane == 0) {
+        if (over) a_ncig[t] = -1;
+        else reg2aln_tail((int)t, j, g.q, g.t, l_seq, l_pac, ctg_off, n_ctg, cigar, n_cigar, mds + md_start[t],
+                          md_start[t + 1] - md_start[t], a_rid, a_pos, a_rev, a_ncig, a_nm, a_mdlen);
+    }
 }
 
 // ------------------------------------------------------------------ BAM records (mem_aln2sam)
@@ -2885,13 +2893,13 @@ extern "C" __global__ void rescue_plan(int n_pairs, const long long* rstart, con
                                        const int* lens, const Pes* pes_all, const int* pair_batch, long long l_pac,
                                        const long long* ctg_off, const long long* ctg_len, int n_ctg,
                                        const signed char* mat, const int* iopt, const int* ioo, const float* foo,
-                                       double coef_fac, const int* ipe, int* n_jobs, const long long* jstart,
-                                       SwJob* jobs) {
+                                       double coef_fac, const int* ipe, int* n_jobs, int* n_into,
+                                       const long long* jstart, SwJob* jobs) {
     long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n_pairs) return;
     PeCtx c;
     pe_ctx(c, mat, iopt, ioo, foo, coef_fac, ipe, 0.f, 0, l_pac, ctg_off, ctg_len, n_ctg);
-    int n = 0;
+    int n = 0, into[2] = {0, 0};  // jobs rescuing read 2p + i
     if (!(c.flag & MEM_F_NO_RESCUE)) {
         const Pes* pes = pes_all + 4 * pair_batch[p];
         for (int i = 0; i < 2; ++i) {
@@ -2914,7 +2922,7 @@ extern "C" __global__ void rescue_plan(int n_pairs, const long long* rstart, con
                                 j.rb = rb; j.re = re; j.read = (int)rm; j.pair = (int)p;
                                 j.key = i << 20 | nb << 2 | r; j.pad = 0;
                             }
-                            ++n;
+                            ++n; ++into[!i];
                         }
                     }
                 }
@@ -2922,7 +2930,7 @@ extern "C" __global__ void rescue_plan(int n_pairs, const long long* rstart, con
             }
         }
     }
-    if (!jobs) n_jobs[p] = n;
+    if (!jobs) { n_jobs[p] = n; n_into[2 * p] = into[0]; n_into[2 * p + 1] = into[1]; }
 }
 
 // ksw_align2 of the listed jobs with the warp code (16-bit scores, or rows the thread code could not keep):

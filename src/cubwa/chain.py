@@ -52,8 +52,12 @@ class Chains:
     def __len__(self) -> int:
         return int(self.read.shape[0])
 
-    def take(self, chains) -> Chains:
-        """The given chains (global indices), in that order, with their seeds."""
+    def take(self, chains, counts=None) -> Chains:
+        """The given chains (global indices), in that order, with their seeds.
+
+        counts: how many of them each read has, when the caller knows (they are then grouped by read, in read
+        order); else counted here.
+        """
         import cupy as cp
 
         n_seeds = (self.seed_start[1:] - self.seed_start[:-1])[chains]
@@ -65,7 +69,9 @@ class Chains:
         read = self.read[chains]
         n_reads = int(self.start.shape[0]) - 1
         start = cp.zeros(n_reads + 1, cp.int64)
-        cp.cumsum(cp.bincount(read, minlength=n_reads), out=start[1:])
+        if counts is None:
+            counts = cp.bincount(read, minlength=n_reads)
+        cp.cumsum(counts, out=start[1:])
         return Chains(
             read=read,
             pos=self.pos[chains],
@@ -292,7 +298,7 @@ def filter_chains(chains: Chains, lengths, opt: MemOptions | None = None) -> Cha
     slot = cp.arange(n, dtype=cp.int64) - chains.start[cread]
     used = cp.flatnonzero(slot < n_sel[cread])
     picked = chains.start[cread[used]] + sel[used]
-    out = chains.take(picked)
+    out = chains.take(picked, counts=n_sel)
     out.weight = sel_w[used]
     out.kept = sel_kept[used]
     return out

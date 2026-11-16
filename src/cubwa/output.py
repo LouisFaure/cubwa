@@ -22,6 +22,8 @@ from .options import MemOptions
 
 THREADS = 64
 WARPS = 4  # warps per block of the reg2aln kernels
+CIG_SLOT = 16  # CIGAR operations per job, clipping included, before the jobs that need more are redone
+MD_SLOT = 64  # MD bytes per job, likewise
 
 
 def gdp_bytes(max_len: int) -> int:
@@ -167,55 +169,53 @@ def reg2aln(index: BwaIndex, codes, offsets, lengths, jb: Jobs, opt: MemOptions 
     if int(err[0]):
         raise RuntimeError("an alignment spans more reference than cubwa makes room for")
     mapped = (jobs["kind"] != 2) & (jobs["kind"] != 4)
-    span = (jobs["qe"] - jobs["qb"]).astype(cp.int64) + (jobs["re"] - jobs["rb"])
-    cig_cap = cp.where(mapped, span + 3, 0)
-    md_cap = cp.where(mapped, 4 * span + 16, 0)
 
     def starts(sizes):
         out = cp.zeros(n + 1, cp.int64)
         cp.cumsum(sizes, out=out[1:])
         return out
 
-    z_start, cig_start, md_start = starts(z_bytes), starts(cig_cap), starts(md_cap)
+    z_start = starts(z_bytes)
     z_all = cp.empty(max(int(z_start[-1]), 1), cp.uint8)
-    cigars = cp.empty(max(int(cig_start[-1]), 1), cp.uint32)
-    mds = cp.empty(max(int(md_start[-1]), 1), cp.uint8)
     rid, rev, ncig, nm, mdlen = (cp.zeros(n, cp.int32) for _ in range(5))
     pos = cp.zeros(n, cp.int64)
-    if n:
-        fn = _kernels.kernel("reg2aln_cigar", max_len)
-        fn.max_dynamic_shared_size_bytes = smem
-        fn(
-            grid,
-            (32 * WARPS,),
-            (
-                np.int32(n),
-                jobs,
-                codes,
-                offsets,
-                lengths,
-                index.pac,
-                np.int64(index.l_pac),
-                cp.asarray([c.offset for c in index.contigs], dtype=cp.int64),
-                np.int32(len(index.contigs)),
-                mat,
-                iopt,
-                w_final,
-                z_start,
-                z_all,
-                cig_start,
-                cigars,
-                md_start,
-                mds,
-                rid,
-                pos,
-                rev,
-                ncig,
-                nm,
-                mdlen,
-            ),
-            shared_mem=smem,
-        )
+    fn = _kernels.kernel("reg2aln_cigar", max_len)
+    fn.max_dynamic_shared_size_bytes = smem
+    ctg_off = cp.asarray([c.offset for c in index.contigs], dtype=cp.int64)
+
+    def run(cig_start, cigars, md_start, mds, tlist, z_all=z_all):
+        m = n if tlist is None else int(tlist.size)
+        if m:
+            fn(
+                ((m + WARPS - 1) // WARPS,),
+                (32 * WARPS,),
+                (
+                    np.int32(m), jobs, codes, offsets, lengths, index.pac, np.int64(index.l_pac), ctg_off,
+                    np.int32(len(index.contigs)), mat, iopt, w_final, z_start, z_all, cig_start, cigars, md_start, mds,
+                    rid, pos, rev, ncig, nm, mdlen, np.uint64(0) if tlist is None else tlist,
+                ),
+                shared_mem=smem,
+            )  # fmt: skip
+
+    # A few CIGAR operations and MD bytes per job; the jobs that need more are redone with room for their span
+    cig_start = starts(cp.where(mapped, CIG_SLOT, 0))
+    md_start = starts(cp.where(mapped, MD_SLOT, 0))
+    cigars = cp.empty(max(int(cig_start[-1]), 1), cp.uint32)
+    mds = cp.empty(max(int(md_start[-1]), 1), cp.uint8)
+    run(cig_start, cigars, md_start, mds, None)
+    over = cp.flatnonzero(ncig < 0).astype(cp.int32)
+    if over.size:
+        span = (jobs["qe"] - jobs["qb"]).astype(cp.int64) + (jobs["re"] - jobs["rb"])
+        big = cp.zeros(n, cp.bool_)
+        big[over] = True
+        cig2, md2 = starts(cp.where(big, span + 3, 0)), starts(cp.where(big, 4 * span + 16, 0))
+        cigars2 = cp.empty(max(int(cig2[-1]), 1), cp.uint32)
+        mds2 = cp.empty(max(int(md2[-1]), 1), cp.uint8)
+        run(cig2, cigars2, md2, mds2, over)
+        cig_start[over] = int(cigars.size) + cig2[over]
+        md_start[over] = int(mds.size) + md2[over]
+        cigars = cp.concatenate([cigars, cigars2])
+        mds = cp.concatenate([mds, mds2])
     del z_all
     return Alignments(rid, pos, rev, ncig, nm, mdlen, cig_start, cigars, md_start, mds)
 

@@ -14,13 +14,20 @@ from .output import bam_header, bam_records, reg2aln, sam_header, se_jobs
 from .pe import pe_jobs, pestat
 from .seeds import collect_intervals
 
+WRITE_BYTES = 64 << 20  # BAM bytes handed to the BGZF writer at a time
+
 
 def align_regions(index: BwaIndex, batch, opt: MemOptions):
     """mem_align1_core for every read of a batch: its regions, deduplicated."""
     iv = collect_intervals(index, batch.codes, batch.offsets, batch.lengths, opt)
-    ch = filter_chains(chain_reads(index, iv, batch.lengths, opt), batch.lengths, opt)
+    ch = chain_reads(index, iv, batch.lengths, opt)
+    del iv
+    ch = filter_chains(ch, batch.lengths, opt)
     rg = extend_chains(index, batch.codes, batch.offsets, batch.lengths, ch, opt)
-    return dedup_regions(index, batch.codes, batch.offsets, batch.lengths, from_extension(rg), opt)
+    del ch
+    rr = from_extension(rg)
+    del rg
+    return dedup_regions(index, batch.codes, batch.offsets, batch.lengths, rr, opt)
 
 
 def mem(
@@ -49,5 +56,10 @@ def mem(
             else:
                 pes, pair_batch = pestat(index, rr, b.bwa_batches, opt)
                 jb = pe_jobs(index, b, rr, pes, pair_batch, opt)
+            del rr
             al = reg2aln(index, b.codes, b.offsets, b.lengths, jb, opt)
-            w.write(bam_records(index, b, jb, al, rg_line, paired=r2 is not None))
+            out = bam_records(index, b, jb, al, rg_line, paired=r2 is not None)
+            del jb, al, b
+            for k in range(0, int(out.size), WRITE_BYTES):  # bounded compression buffers
+                w.write(out[k : k + WRITE_BYTES])
+            del out
