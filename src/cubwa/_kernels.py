@@ -630,7 +630,8 @@ extern "C" __global__ void filter_chains(int n_reads, const long long* cstart, c
     unsigned char* alt = alt_all + c0;
     if (lane == 0) n_sel[r] = 0;
     if (n == 0) return;
-    for (int i = lane; i < n; i += 32) w[i] = chain_weight(srbeg, sqbeg, slen, seed_start[c0 + i], seed_start[c0 + i + 1]);
+    for (int i = lane; i < n; i += 32)
+        w[i] = chain_weight(srbeg, sqbeg, slen, seed_start[c0 + i], seed_start[c0 + i + 1]);
     __syncwarp();
     if (lane == 0) {
         int k = 0;
