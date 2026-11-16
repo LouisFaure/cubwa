@@ -1424,10 +1424,11 @@ extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
             if (rbeg[0] < l_pac) rmax1 = l_pac;
             else rmax0 = l_pac;
         }
-        {  // bns_fetch_seq: clip to the contig of the first seed
+        {  // bns_fetch_seq: clip to the contig of the first seed, which is the chain's (chain_reads takes it from the
+           // first seed with intv2rid)
             long long mid = rbeg[0];
             int is_rev = mid >= l_pac;
-            int rid = pos2rid(ctg_off, n_ctg, l_pac, depos(l_pac, mid));
+            int rid = crid[c];
             long long far_beg = ctg_off[rid], far_end = far_beg + ctg_len[rid];
             if (is_rev) {
                 long long t = far_beg;
@@ -1440,11 +1441,28 @@ extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
         // seeds by score (= length here), then index: srt = score << 32 | i, sorted ascending (keys are
         // distinct, so the rank of each key is its slot)
         unsigned long long* srt = srt_all + s0;
-        for (int i = lane; i < n; i += 32) {
-            unsigned long long v = (unsigned long long)len[i] << 32 | (unsigned)i;
+        if (n <= 32) {  // ranks by shuffles
+            unsigned long long v = lane < n ? (unsigned long long)len[lane] << 32 | (unsigned)lane : ~0ull;
             int rk = 0;
-            for (int j = 0; j < n; ++j) rk += ((unsigned long long)len[j] << 32 | (unsigned)j) < v;
-            srt[rk] = v;
+            for (int j = 0; j < n; ++j) rk += __shfl_sync(0xffffffffu, v, j) < v;
+            if (lane < n) srt[rk] = v;
+        } else {  // a bitonic network on srt (ascending comparators only; past n counts as the largest)
+            for (int i = lane; i < n; i += 32) srt[i] = (unsigned long long)len[i] << 32 | (unsigned)i;
+            __syncwarp();
+            int N = 1;
+            while (N < n) N <<= 1;
+            for (int k = 2; k <= N; k <<= 1)
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    bool mirror = j == k >> 1;
+                    for (int cc = lane; cc < N >> 1; cc += 32) {
+                        int i0 = ((cc & ~(j - 1)) << 1) | (cc & (j - 1)), i1 = mirror ? i0 ^ (k - 1) : i0 + j;
+                        if (i1 < n) {
+                            unsigned long long x0 = srt[i0], x1 = srt[i1];
+                            if (x1 < x0) { srt[i0] = x1; srt[i1] = x0; }
+                        }
+                    }
+                    __syncwarp();
+                }
         }
         __syncwarp();
         for (int k = n - 1; k >= 0; --k) {
