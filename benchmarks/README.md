@@ -37,8 +37,10 @@ whole process tree; GPU memory the peak device memory in use.
 | `wgs5M` | cubwa (7d5eaa3) | 29.4 s | 1.5 GiB | 21.9 GiB | 100% of 10,000,006 records |
 | `atac5M` | cubwa (8448689) | 9.95 s | 1.9 GiB | 21.0 GiB | 100% of 10,000,208 records |
 | `wgs5M` | cubwa (8448689) | 21.6 s | 1.9 GiB | 18.5 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (f710d4f) | 9.83 s | 1.8 GiB | 21.0 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (f710d4f) | 19.0 s | 1.9 GiB | 18.3 GiB | 100% of 10,000,006 records |
 
-cubwa (8448689) is 5.3x faster than Parabricks on `atac5M` and 2.4x on
+cubwa (f710d4f) is 5.3x faster than Parabricks on `atac5M` and 2.7x on
 `wgs5M`, with half its GPU memory and far less host memory. Wall times include loading
 the index (0.7 s, from the page cache) and assume the kernels are already
 compiled: a first run builds them, about 10 s per read-length bucket.
@@ -99,6 +101,15 @@ From 7d5eaa3 to 8448689:
 
 Per group, pe_jobs went from 0.87 to 0.55 s on ATAC and from 0.25 to 0.20 s on
 WGS.
+
+From 8448689 to f710d4f: the lazy-F loop of the rescue Smith-Waterman runs in
+closed form. That loop only lowers f and raises H to it, so H ends as the max
+of H and the f entering its lane, less e_ins per segment; the f entering each
+lane is a scan over the 16 lanes. One pass with no branch replaces up to 16
+with a test after each segment, for the same H (WGS 168 to 61 ms per group,
+pe_jobs 0.20 to 0.10 s; ATAC, 4 segments, 244 to 224 ms). In extension, the
+contig clip uses the chain's contig and the seeds of a chain sort by shuffles
+or a bitonic network (ATAC 0.283 to 0.273 s per group).
 
 \*Other jobs shared the CPUs during this run.
 
