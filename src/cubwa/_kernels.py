@@ -1509,60 +1509,149 @@ __device__ int gen_cigar_band(const Opt& o, int l_query, int rlen, int w_) {
     return w > min_w ? w : min_w;
 }
 
-// The query (nt4; '-' as N) and reference of a job, both reversed on the reverse strand (bwa_gen_cigar2)
-__device__ void job_seqs(const unsigned char* query, int qb, int l_query, const unsigned char* pac, long long l_pac,
-                         long long rb, int rlen, unsigned char* qbuf, unsigned char* rbuf) {
-    int rev = rb >= l_pac;
-    for (int k = 0; k < rlen; ++k) rbuf[rev ? rlen - 1 - k : k] = (unsigned char)ref_base(pac, l_pac, rb + k);
-    for (int k = 0; k < l_query; ++k) {
+// mem_reg2aln on the GPU, one warp per job. The query and the reference of the job, the DP row and (when it
+// fits) the backtrack matrix sit in this warp's shared memory; the lanes cover the band 32 columns at a time.
+// In ksw_global2, M depends on the previous row only, E on M and E of the column, and F on M of the row only:
+// F(j) = max(MINUS_INF - (j - beg) * e_ins, max over k in [beg, j) of M(k) - oe_ins - (j - 1 - k) * e_ins), a
+// max-plus prefix scan. The integer arithmetic is bwa's, -inf sentinels included, so the directions match.
+#define ZCAP 8192  // backtrack bytes kept in shared memory per warp
+#define GDP_BYTES (MAX_LEN + 16 + PATCH_CAP + 16 + 8 * (MAX_LEN + 2) + ZCAP)
+
+struct GDp { unsigned char *q, *t, *z; int *eh_h, *eh_e; };
+
+__device__ GDp gdp_of(unsigned char* base) {
+    GDp g;
+    g.q = base; g.t = base + MAX_LEN + 16;
+    g.eh_h = (int*)(g.t + PATCH_CAP + 16); g.eh_e = g.eh_h + MAX_LEN + 2;
+    g.z = (unsigned char*)(g.eh_e + MAX_LEN + 2);
+    return g;
+}
+
+// The query (nt4; '-' as N) and reference of a job into shared memory, both reversed on the reverse strand
+__device__ void job_seqs_warp(const unsigned char* query, int qb, int l_query, const unsigned char* pac,
+                              long long l_pac, long long rb, int rlen, unsigned char* qbuf, unsigned char* rbuf) {
+    int lane = threadIdx.x & 31, rev = rb >= l_pac;
+    for (int k = lane; k < rlen; k += 32) rbuf[rev ? rlen - 1 - k : k] = (unsigned char)ref_base(pac, l_pac, rb + k);
+    for (int k = lane; k < l_query; k += 32) {
         unsigned char c = query[qb + k];
         qbuf[rev ? l_query - 1 - k : k] = c < 5 ? c : 4;
     }
+    __syncwarp();
 }
 
-// mem_reg2aln, first pass: the band of the global alignment bwa keeps (w_ of its last bwa_gen_cigar2 call),
-// and the bytes of its backtrack matrix
+// ksw_global2 of q[0, qlen) and t[0, tlen) with band w, for one warp; with z, the backtrack matrix too (n_col
+// columns). Returns its score, lane-uniform.
+__device__ int ksw_global2_warp(int qlen, const unsigned char* q, int tlen, const unsigned char* t, const Opt& o,
+                                int w, int* eh_h, int* eh_e, unsigned char* z, int n_col) {
+    const unsigned FULL = 0xffffffffu;
+    const int SCAN_NONE = (int)0x80000000;
+    int lane = threadIdx.x & 31;
+    int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins;
+    for (int j = lane; j <= qlen; j += 32) {
+        eh_h[j] = j == 0 ? 0 : j <= w ? -(o.o_ins + o.e_ins * j) : MINUS_INF;
+        eh_e[j] = MINUS_INF;
+    }
+    __syncwarp();
+    for (int i = 0; i < tlen; ++i) {
+        const signed char* mrow = o.mat + t[i] * 5;
+        int beg = i > w ? i - w : 0;
+        int end = i + w + 1 < qlen ? i + w + 1 : qlen;
+        int prev_h = beg == 0 ? -(o.o_del + o.e_del * (i + 1)) : MINUS_INF;  // h1: H(i, j - 1)
+        int carry = SCAN_NONE;
+        unsigned char* zi = z ? z + (long long)i * n_col : 0;
+        for (int j0 = beg; j0 < end; j0 += 32) {
+            int j = j0 + lane;
+            bool in = j < end;
+            int m = 0, e = 0;
+            if (in) { m = eh_h[j] + mrow[q[j]]; e = eh_e[j]; }
+            int incl = in ? m - oe_ins + j * o.e_ins : SCAN_NONE;
+#pragma unroll
+            for (int dd = 1; dd < 32; dd <<= 1) {
+                int v = __shfl_up_sync(FULL, incl, dd);
+                if (lane >= dd) incl = incl > v ? incl : v;
+            }
+            int P = __shfl_up_sync(FULL, incl, 1);
+            if (lane == 0) P = SCAN_NONE;
+            P = P > carry ? P : carry;
+            int f = MINUS_INF - (j - beg) * o.e_ins;
+            if (P != SCAN_NONE) { int g = P - (j - 1) * o.e_ins; f = f > g ? f : g; }
+            unsigned char d = m >= e ? 0 : 1;
+            int h = m >= e ? m : e;
+            d = h >= f ? d : 2;
+            h = h >= f ? h : f;
+            int x = m - oe_del;
+            int en = e - o.e_del;
+            d |= en > x ? 1 << 2 : 0;
+            en = en > x ? en : x;
+            x = m - oe_ins;
+            d |= f - o.e_ins > x ? 2 << 4 : 0;
+            int hp = __shfl_up_sync(FULL, h, 1);
+            if (lane == 0) hp = prev_h;
+            if (in) {
+                eh_h[j] = hp;
+                eh_e[j] = en;
+                if (zi) zi[j - beg] = d;
+            }
+            int last = end - 1 - j0 < 31 ? end - 1 - j0 : 31;
+            prev_h = __shfl_sync(FULL, h, last);
+            int cc = __shfl_sync(FULL, incl, last);
+            carry = carry > cc ? carry : cc;
+        }
+        __syncwarp();
+        if (lane == 0) { eh_h[end] = prev_h; eh_e[end] = MINUS_INF; }
+        __syncwarp();
+    }
+    return eh_h[qlen];
+}
+
+// mem_reg2aln, first pass, one warp per job: the band bwa keeps (w_ of its last bwa_gen_cigar2 call), and the
+// bytes of its backtrack matrix when they do not fit in shared memory (else 0)
 extern "C" __global__ void reg2aln_band(int n_jobs, const Job* jobs, const unsigned char* seqs, const long long* off,
                                         const unsigned char* pac, long long l_pac, const signed char* mat,
                                         const int* iopt, int* w_final, long long* z_bytes, int* err) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n_jobs) return;
+    extern __shared__ __align__(16) unsigned char gdp_all[];
+    long long t = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (t >= n_jobs) return;  // whole warps
+    GDp g = gdp_of(gdp_all + (threadIdx.x >> 5) * GDP_BYTES);
     const Job& j = jobs[t];
-    w_final[t] = 0; z_bytes[t] = 0;
+    if (lane == 0) { w_final[t] = 0; z_bytes[t] = 0; }
     if (j.kind == 2 || j.kind == 4) return;
     Opt o;
     load_opt(o, mat, iopt);
     int qb = j.qb, qe = j.qe, l_query = qe - qb;
     long long rb = j.rb, re = j.re;
     int rlen = (int)(re - rb);
-    if (rlen > PATCH_CAP || l_query > MAX_LEN) { atomicExch(err, 1); return; }
+    if (rlen > PATCH_CAP || l_query > MAX_LEN) { if (lane == 0) atomicExch(err, 1); return; }
     int tmp = infer_bw(l_query, rlen, j.truesc, o.a, o.o_del, o.e_del);
     int w2 = infer_bw(l_query, rlen, j.truesc, o.a, o.o_ins, o.e_ins);
     w2 = w2 > tmp ? w2 : tmp;
     if (w2 > o.w) w2 = w2 < j.w ? w2 : j.w;
-    unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
-    int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
-    const unsigned char* query = seqs + off[j.read];
-    job_seqs(query, qb, l_query, pac, l_pac, rb, rlen, qbuf, rbuf);
+    job_seqs_warp(seqs + off[j.read], qb, l_query, pac, l_pac, rb, rlen, g.q, g.t);
     int i = 0, last_sc = -(1 << 30), score, used;
     do {
         w2 = w2 < o.w << 2 ? w2 : o.w << 2;
         used = w2;
         if (l_query == rlen && w2 == 0) {
             score = 0;
-            for (int k = 0; k < l_query; ++k) score += o.mat[rbuf[k] * 5 + qbuf[k]];
+            for (int k = lane; k < l_query; k += 32) score += o.mat[g.t[k] * 5 + g.q[k]];
+            score = __reduce_add_sync(0xffffffffu, score);
         } else {
-            score = ksw_global2_score(l_query, qbuf, rlen, rbuf, o, gen_cigar_band(o, l_query, rlen, w2), eh_h, eh_e);
+            score = ksw_global2_warp(l_query, g.q, rlen, g.t, o, gen_cigar_band(o, l_query, rlen, w2), g.eh_h, g.eh_e,
+                                     0, 0);
         }
         if (score == last_sc || w2 == o.w << 2) break;
         last_sc = score;
         w2 <<= 1;
     } while (++i < 3 && score < j.truesc - o.a);
-    w_final[t] = used;
-    if (!(l_query == rlen && used == 0)) {
-        int w = gen_cigar_band(o, l_query, rlen, used);
-        int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
-        z_bytes[t] = (long long)n_col * rlen;
+    if (lane == 0) {
+        w_final[t] = used;
+        if (!(l_query == rlen && used == 0)) {
+            int w = gen_cigar_band(o, l_query, rlen, used);
+            int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
+            long long zb = (long long)n_col * rlen;
+            z_bytes[t] = zb > ZCAP ? zb : 0;
+        }
     }
 }
 
@@ -1579,90 +1668,14 @@ __device__ int put_uint(char* s, int n, unsigned v) {  // decimal digits of v at
     return n;
 }
 
-// mem_reg2aln, second pass: the global alignment with its backtrack, CIGAR (bwa's op codes MIDSH),
-// NM and MD, the position. CIGAR and MD of job t: at cig_start[t] and md_start[t].
-extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsigned char* seqs,
-                                         const long long* off, const int* lens, const unsigned char* pac,
-                                         long long l_pac, const long long* ctg_off, int n_ctg,
-                                         const signed char* mat, const int* iopt, const int* w_final,
-                                         const long long* z_start, unsigned char* z_all,
-                                         const long long* cig_start, unsigned* cigars, const long long* md_start,
-                                         char* mds, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig,
-                                         int* a_nm, int* a_mdlen) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n_jobs) return;
-    const Job& j = jobs[t];
-    if (j.kind == 2 || j.kind == 4) {
-        a_rid[t] = -1; a_pos[t] = -1; a_rev[t] = 0; a_ncig[t] = 0; a_nm[t] = 0; a_mdlen[t] = 0;
-        return;
-    }
-    Opt o;
-    load_opt(o, mat, iopt);
-    int qb = j.qb, qe = j.qe, l_query = qe - qb, l_seq = lens[j.read];
+// The end of mem_reg2aln after the global alignment, one thread: NM and MD, leading or trailing deletions
+// squeezed out, clipping, the contig and position. qbuf and rbuf as job_seqs makes them.
+__device__ void reg2aln_tail(int t, const Job& j, const unsigned char* qbuf, const unsigned char* rbuf, int l_seq,
+                             long long l_pac, const long long* ctg_off, int n_ctg, unsigned* cigar, int n_cigar,
+                             char* md, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig, int* a_nm,
+                             int* a_mdlen) {
+    int qb = j.qb, qe = j.qe;
     long long rb = j.rb, re = j.re;
-    int rlen = (int)(re - rb);
-    unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
-    const unsigned char* query = seqs + off[j.read];
-    job_seqs(query, qb, l_query, pac, l_pac, rb, rlen, qbuf, rbuf);
-    unsigned* cigar = cigars + cig_start[t];
-    char* md = mds + md_start[t];
-    int n_cigar = 0, w_ = w_final[t];
-    if (l_query == rlen && w_ == 0) {
-        cigar[0] = (unsigned)l_query << 4;
-        n_cigar = 1;
-    } else {  // ksw_global2 with the backtrack
-        int w = gen_cigar_band(o, l_query, rlen, w_);
-        int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
-        unsigned char* z = z_all + z_start[t];
-        int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins;
-        int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
-        int jj;
-        eh_h[0] = 0; eh_e[0] = MINUS_INF;
-        for (jj = 1; jj <= l_query && jj <= w; ++jj) { eh_h[jj] = -(o.o_ins + o.e_ins * jj); eh_e[jj] = MINUS_INF; }
-        for (; jj <= l_query; ++jj) eh_h[jj] = eh_e[jj] = MINUS_INF;
-        for (int i = 0; i < rlen; ++i) {
-            int f = MINUS_INF, h1, beg, end, x;
-            const signed char* mrow = o.mat + rbuf[i] * 5;
-            beg = i > w ? i - w : 0;
-            end = i + w + 1 < l_query ? i + w + 1 : l_query;
-            h1 = beg == 0 ? -(o.o_del + o.e_del * (i + 1)) : MINUS_INF;
-            unsigned char* zi = z + (long long)i * n_col;
-            for (jj = beg; jj < end; ++jj) {
-                int h, m = eh_h[jj], e = eh_e[jj];
-                unsigned char d;
-                eh_h[jj] = h1;
-                m += mrow[qbuf[jj]];
-                d = m >= e ? 0 : 1;
-                h = m >= e ? m : e;
-                d = h >= f ? d : 2;
-                h = h >= f ? h : f;
-                h1 = h;
-                x = m - oe_del;
-                e -= o.e_del;
-                d |= e > x ? 1 << 2 : 0;
-                e = e > x ? e : x;
-                eh_e[jj] = e;
-                x = m - oe_ins;
-                f -= o.e_ins;
-                d |= f > x ? 2 << 4 : 0;
-                f = f > x ? f : x;
-                zi[jj - beg] = d;
-            }
-            eh_h[end] = h1; eh_e[end] = MINUS_INF;
-        }
-        int i = rlen - 1, k = (i + w + 1 < l_query ? i + w + 1 : l_query) - 1, which = 0;
-        while (i >= 0 && k >= 0) {
-            which = z[(long long)i * n_col + (k - (i > w ? i - w : 0))] >> (which << 1) & 3;
-            if (which == 0) { push_cigar(cigar, &n_cigar, 0, 1); --i; --k; }
-            else if (which == 1) { push_cigar(cigar, &n_cigar, 2, 1); --i; }
-            else { push_cigar(cigar, &n_cigar, 1, 1); --k; }
-        }
-        if (i >= 0) push_cigar(cigar, &n_cigar, 2, i + 1);
-        if (k >= 0) push_cigar(cigar, &n_cigar, 1, k + 1);
-        for (i = 0; i < n_cigar >> 1; ++i) {
-            unsigned x = cigar[i]; cigar[i] = cigar[n_cigar - 1 - i]; cigar[n_cigar - 1 - i] = x;
-        }
-    }
     // NM and MD, on the sequences as aligned (reversed on the reverse strand)
     const char* int2base = rb < l_pac ? "ACGTN" : "TGCAN";
     int x = 0, y = 0, u = 0, n_mm = 0, n_gap = 0, ml = 0;
@@ -1713,6 +1726,64 @@ extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsi
     int rid = pos2rid(ctg_off, n_ctg, l_pac, pos);
     a_rid[t] = rid; a_pos[t] = pos - ctg_off[rid]; a_rev[t] = is_rev; a_ncig[t] = n_cigar;
     a_nm[t] = n_mm + n_gap; a_mdlen[t] = ml;
+}
+
+
+// mem_reg2aln, second pass, one warp per job: the global alignment with its backtrack, CIGAR (bwa's op codes
+// MIDSH), NM and MD, the position. CIGAR and MD of job t: at cig_start[t] and md_start[t]; the backtrack matrix
+// in shared memory, or at z_start[t] when the first pass gave it bytes.
+extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsigned char* seqs,
+                                         const long long* off, const int* lens, const unsigned char* pac,
+                                         long long l_pac, const long long* ctg_off, int n_ctg,
+                                         const signed char* mat, const int* iopt, const int* w_final,
+                                         const long long* z_start, unsigned char* z_all,
+                                         const long long* cig_start, unsigned* cigars, const long long* md_start,
+                                         char* mds, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig,
+                                         int* a_nm, int* a_mdlen) {
+    extern __shared__ __align__(16) unsigned char gdp_all[];
+    long long t = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (t >= n_jobs) return;  // whole warps
+    GDp g = gdp_of(gdp_all + (threadIdx.x >> 5) * GDP_BYTES);
+    const Job& j = jobs[t];
+    if (j.kind == 2 || j.kind == 4) {
+        if (lane == 0) { a_rid[t] = -1; a_pos[t] = -1; a_rev[t] = 0; a_ncig[t] = 0; a_nm[t] = 0; a_mdlen[t] = 0; }
+        return;
+    }
+    Opt o;
+    load_opt(o, mat, iopt);
+    int qb = j.qb, qe = j.qe, l_query = qe - qb, l_seq = lens[j.read];
+    long long rb = j.rb, re = j.re;
+    int rlen = (int)(re - rb);
+    job_seqs_warp(seqs + off[j.read], qb, l_query, pac, l_pac, rb, rlen, g.q, g.t);
+    unsigned* cigar = cigars + cig_start[t];
+    int n_cigar = 0, w_ = w_final[t];
+    if (l_query == rlen && w_ == 0) {
+        cigar[0] = (unsigned)l_query << 4;
+        n_cigar = 1;
+    } else {  // ksw_global2 with the backtrack
+        int w = gen_cigar_band(o, l_query, rlen, w_);
+        int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
+        unsigned char* z = (long long)n_col * rlen > ZCAP ? z_all + z_start[t] : g.z;
+        ksw_global2_warp(l_query, g.q, rlen, g.t, o, w, g.eh_h, g.eh_e, z, n_col);
+        if (lane == 0) {
+            int i = rlen - 1, k = (i + w + 1 < l_query ? i + w + 1 : l_query) - 1, which = 0;
+            while (i >= 0 && k >= 0) {
+                which = z[(long long)i * n_col + (k - (i > w ? i - w : 0))] >> (which << 1) & 3;
+                if (which == 0) { push_cigar(cigar, &n_cigar, 0, 1); --i; --k; }
+                else if (which == 1) { push_cigar(cigar, &n_cigar, 2, 1); --i; }
+                else { push_cigar(cigar, &n_cigar, 1, 1); --k; }
+            }
+            if (i >= 0) push_cigar(cigar, &n_cigar, 2, i + 1);
+            if (k >= 0) push_cigar(cigar, &n_cigar, 1, k + 1);
+            for (i = 0; i < n_cigar >> 1; ++i) {
+                unsigned x = cigar[i]; cigar[i] = cigar[n_cigar - 1 - i]; cigar[n_cigar - 1 - i] = x;
+            }
+        }
+    }
+    if (lane == 0)
+        reg2aln_tail((int)t, j, g.q, g.t, l_seq, l_pac, ctg_off, n_ctg, cigar, n_cigar, mds + md_start[t], a_rid,
+                     a_pos, a_rev, a_ncig, a_nm, a_mdlen);
 }
 
 // ------------------------------------------------------------------ BAM records (mem_aln2sam)

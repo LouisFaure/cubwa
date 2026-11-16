@@ -21,6 +21,13 @@ from .index import BwaIndex
 from .options import MemOptions
 
 THREADS = 64
+WARPS = 4  # warps per block of the reg2aln kernels
+
+
+def gdp_bytes(max_len: int) -> int:
+    """Shared memory of one warp of reg2aln (GDP_BYTES): query, reference, DP row, backtrack matrix."""
+    return max_len + 16 + (max_len + 1024) + 16 + 8 * (max_len + 2) + 8192
+
 
 JOB_DTYPE = np.dtype(
     [("rb", "<i8"), ("re", "<i8")]
@@ -142,15 +149,20 @@ def reg2aln(index: BwaIndex, codes, offsets, lengths, jb: Jobs, opt: MemOptions 
     jobs = jb.jobs
     n = int(jobs.shape[0])
     mat, iopt = cp.asarray(score_matrix(opt.a, opt.b)), _iopt(opt)
-    grid = ((n + THREADS - 1) // THREADS,)
+    # one warp per job, WARPS per block, each with its shared memory (gdp_bytes)
+    grid = ((n + WARPS - 1) // WARPS,)
+    smem = WARPS * gdp_bytes(max_len)
     w_final = cp.zeros(n, cp.int32)
     z_bytes = cp.zeros(n, cp.int64)
     err = cp.zeros(1, cp.int32)
     if n:
-        _kernels.kernel("reg2aln_band", max_len)(
+        fn = _kernels.kernel("reg2aln_band", max_len)
+        fn.max_dynamic_shared_size_bytes = smem
+        fn(
             grid,
-            (THREADS,),
+            (32 * WARPS,),
             (np.int32(n), jobs, codes, offsets, index.pac, np.int64(index.l_pac), mat, iopt, w_final, z_bytes, err),
+            shared_mem=smem,
         )
     if int(err[0]):
         raise RuntimeError("an alignment spans more reference than cubwa makes room for")
@@ -171,9 +183,11 @@ def reg2aln(index: BwaIndex, codes, offsets, lengths, jb: Jobs, opt: MemOptions 
     rid, rev, ncig, nm, mdlen = (cp.zeros(n, cp.int32) for _ in range(5))
     pos = cp.zeros(n, cp.int64)
     if n:
-        _kernels.kernel("reg2aln_cigar", max_len)(
+        fn = _kernels.kernel("reg2aln_cigar", max_len)
+        fn.max_dynamic_shared_size_bytes = smem
+        fn(
             grid,
-            (THREADS,),
+            (32 * WARPS,),
             (
                 np.int32(n),
                 jobs,
@@ -200,6 +214,7 @@ def reg2aln(index: BwaIndex, codes, offsets, lengths, jb: Jobs, opt: MemOptions 
                 nm,
                 mdlen,
             ),
+            shared_mem=smem,
         )
     del z_all
     return Alignments(rid, pos, rev, ncig, nm, mdlen, cig_start, cigars, md_start, mds)
