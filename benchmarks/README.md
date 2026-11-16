@@ -44,14 +44,20 @@ at once; the bwa batches stay marked for the insert-size statistics.
 thread, parsing on the GPU). GPU memory is the peak of the CuPy pool, index
 included.
 
-| Set | Index load | FASTQ | Seeding | Chaining | Filtering | Peak GPU memory |
-|---|---:|---:|---:|---:|---:|---:|
-| `atac5M` | 5.0 s | 1.1 s | 1.6 s | 1.2 s | 0.42 s | 23.8 GiB |
-| `wgs5M` | 5.0 s | 2.0 s | 9.5 s | 3.0 s | 0.55 s | 15.9 GiB |
+| Set | Index load | FASTQ | Seeding | Chaining | Filtering | Extension | Peak GPU memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `atac5M` | 5.0 s | 1.1 s | 1.6 s | 1.2 s | 0.42 s | 3.3 s | 23.8 GiB |
+| `wgs5M` | 5.0 s | 2.0 s | 9.5 s | 3.0 s | 0.55 s | 10.1 s | 15.9 GiB |
 
 Groups of 100 Mb. The index (BWT, SA, packed reference) takes 5.0 GiB of GPU
 memory. Chaining and filtering keep scratch room per hit and per chain, most
 of the peak: to be cut down.
+
+Extension runs one warp per read. Within a row of `ksw_extend2`, the
+deletion and insertion scores come from the diagonal score only, so a row
+is a max-plus prefix scan across the lanes; the band, row maximum, Z-drop
+and early stops are warp votes on the same values as in `ksw.c`. With one
+thread per read it took 45.8 s on `wgs5M` (5.6 G cells/s).
 
 Filtering runs one warp per read: some reads have over 1,000 chains, and the
 pairwise overlap test of `mem_chain_flt` is quadratic in them. With one

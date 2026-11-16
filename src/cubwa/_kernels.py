@@ -710,6 +710,356 @@ extern "C" __global__ void filter_chains(int n_reads, const long long* cstart, c
         n_sel[r] = k;
     }
 }
+
+// ------------------------------------------------------------------ seed extension (mem_chain2aln)
+
+struct Opt {
+    signed char mat[30];  // bwa_fill_scmat; a query '-' (code 5) reads mat[t * 5 + 5] as bwa does
+    int a, o_del, e_del, o_ins, e_ins, w, pen_clip5, pen_clip3, zdrop;
+};
+
+__device__ __forceinline__ int get_pac(const unsigned char* pac, long long l) {
+    return (pac[l >> 2] >> ((~l & 3) << 1)) & 3;
+}
+
+// The base at forward-reverse coordinate pos (bns_get_seq)
+__device__ __forceinline__ int ref_base(const unsigned char* pac, long long l_pac, long long pos) {
+    return pos < l_pac ? get_pac(pac, pos) : 3 - get_pac(pac, (l_pac << 1) - 1 - pos);
+}
+
+__device__ int cal_max_gap(const Opt& o, int qlen) {
+    int l_del = (int)((double)(qlen * o.a - o.o_del) / o.e_del + 1.);
+    int l_ins = (int)((double)(qlen * o.a - o.o_ins) / o.e_ins + 1.);
+    int l = l_del > l_ins ? l_del : l_ins;
+    l = l > 1 ? l : 1;
+    return l < o.w << 1 ? l : o.w << 1;
+}
+
+// --- ksw_extend2 for one warp. The row of the DP (eh of ksw.c), the query and the reference rows sit
+// in this warp's shared memory; the lanes cover the band 32 columns at a time. Within a row of
+// ksw_extend2, M and E depend only on the previous row, and F only on M:
+// F(j) = max over k in [beg, j) of max(M(k) - oe_ins, 0) - (j - 1 - k) * e_ins, a max-plus prefix
+// scan. The band (beg, end), the row maximum and its last position, gscore, the Z-drop and the
+// early stops are then the same quantities as in ksw.c, computed with warp votes.
+#define NEG (-(1 << 29))
+
+struct WarpDp {           // this warp's shared memory
+    unsigned char* tref;  // reference rows
+    int *eh_h, *eh_e;     // MAX_LEN + 1 each
+    unsigned char* q;     // MAX_LEN
+};
+
+__device__ int ksw_extend2_warp(int qlen, const unsigned char* q, int q_step, int tlen, const unsigned char* pac,
+                                long long l_pac, long long t0, int t_step, const Opt& o, int w, int end_bonus,
+                                int h0, int* _qle, int* _tle, int* _gtle, int* _gscore, int* _max_off,
+                                const WarpDp& sh) {
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins, e_del = o.e_del, e_ins = o.e_ins;
+    int max = 0;
+    for (int i = 0; i < 25; ++i) max = max > o.mat[i] ? max : o.mat[i];
+    int max_ins = (int)((double)(qlen * max + end_bonus - o.o_ins) / e_ins + 1.);
+    max_ins = max_ins > 1 ? max_ins : 1;
+    w = w < max_ins ? w : max_ins;
+    int max_del = (int)((double)(qlen * max + end_bonus - o.o_del) / e_del + 1.);
+    max_del = max_del > 1 ? max_del : 1;
+    w = w < max_del ? w : max_del;
+    // the rows that can run: from row qlen + w on the band is empty and the loop stops
+    int rows = tlen < qlen + w + 1 ? tlen : qlen + w + 1;
+    int* eh_h = sh.eh_h;
+    int* eh_e = sh.eh_e;
+    int v1 = h0 > oe_ins ? h0 - oe_ins : 0;
+    for (int j = lane; j <= qlen; j += 32) {
+        // the first row: eh[0] = h0, eh[1] = v1, then minus e_ins while the previous is above e_ins
+        eh_h[j] = j == 0 ? h0 : j == 1 ? v1 : v1 > (j - 1) * e_ins ? v1 - (j - 1) * e_ins : 0;
+        eh_e[j] = 0;
+        if (j < qlen) sh.q[j] = q[q_step * j];
+    }
+    for (int i = lane; i < rows; i += 32) sh.tref[i] = (unsigned char)ref_base(pac, l_pac, t0 + (long long)t_step * i);
+    __syncwarp();
+    max = h0;
+    int max_i = -1, max_j = -1, max_ie = -1, gscore = -1, max_off = 0;
+    int beg = 0, end = qlen;
+    for (int i = 0; i < rows; ++i) {
+        const signed char* mrow = o.mat + sh.tref[i] * 5;
+        if (beg < i - w) beg = i - w;
+        if (end > i + w + 1) end = i + w + 1;
+        if (end > qlen) end = qlen;
+        int h1_0 = 0;
+        if (beg == 0) {
+            h1_0 = h0 - (o.o_del + e_del * (i + 1));
+            if (h1_0 < 0) h1_0 = 0;
+        }
+        int key = -1, carry_p = NEG, prev_h = h1_0;  // prev_h: H(i, j - 1) for the next chunk's first column
+        int first_nz = end, last_nz = -1;           // the non-zero cells written in [beg, end), for the next band
+        for (int j0 = beg; j0 < end; j0 += 32) {
+            int j = j0 + lane;
+            bool in = j < end;
+            int eh = in ? eh_h[j] : 0, ee = in ? eh_e[j] : 0;
+            int M = in ? (eh ? eh + mrow[sh.q[j]] : 0) : 0;
+            int T = M - oe_ins;
+            T = T > 0 ? T : 0;
+            int incl = in ? T + j * e_ins : NEG;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                int v = __shfl_up_sync(FULL, incl, d);
+                if (lane >= d) incl = incl > v ? incl : v;
+            }
+            int P = __shfl_up_sync(FULL, incl, 1);
+            if (lane == 0) P = NEG;
+            P = P > carry_p ? P : carry_p;
+            int F = P == NEG ? 0 : P - (j - 1) * e_ins;
+            int h = M > ee ? M : ee;
+            h = h > F ? h : F;
+            int t = M - oe_del;
+            t = t > 0 ? t : 0;
+            int e = ee - e_del;
+            e = e > t ? e : t;
+            int hp = __shfl_up_sync(FULL, h, 1);
+            if (lane == 0) hp = prev_h;
+            if (in) {
+                eh_h[j] = hp;  // eh[j].h becomes H(i, j - 1)
+                eh_e[j] = e;   // E(i + 1, j)
+                int k = h << 10 | j;  // the max, then the last column holding it
+                key = key > k ? key : k;
+            }
+            unsigned nz = __ballot_sync(FULL, in && (hp != 0 || e != 0));
+            if (nz) {
+                if (first_nz == end) first_nz = j0 + __ffs(nz) - 1;
+                last_nz = j0 + 31 - __clz(nz);
+            }
+            int last = end - 1 - j0 < 31 ? end - 1 - j0 : 31;
+            prev_h = __shfl_sync(FULL, h, last);
+            int c = __shfl_sync(FULL, incl, last);
+            carry_p = carry_p > c ? carry_p : c;
+        }
+        key = __reduce_max_sync(FULL, key);
+        int m = key < 0 ? 0 : key >> 10, mj = key < 0 ? -1 : (key & 1023);
+        int h_last = prev_h;  // h1 after the row of ksw.c: H(i, end - 1), or h1_0 when the band is empty
+        __syncwarp();
+        if (lane == 0) { eh_h[end] = h_last; eh_e[end] = 0; }
+        __syncwarp();
+        int jj = beg < end ? end : beg;  // j after the loop of ksw.c
+        if (jj == qlen) {
+            max_ie = gscore > h_last ? max_ie : i;
+            gscore = gscore > h_last ? gscore : h_last;
+        }
+        if (m == 0) break;
+        if (m > max) {
+            max = m; max_i = i; max_j = mj;
+            int d = mj - i < 0 ? i - mj : mj - i;
+            max_off = max_off > d ? max_off : d;
+        } else if (o.zdrop > 0) {
+            if (i - max_i > mj - max_j) {
+                if (max - m - ((i - max_i) - (mj - max_j)) * e_del > o.zdrop) break;
+            } else {
+                if (max - m - ((mj - max_j) - (i - max_i)) * e_ins > o.zdrop) break;
+            }
+        }
+        // the next band: from the first non-zero cell in [beg, end), to two past the last in [beg', end];
+        // cell end holds (h_last, 0)
+        int nb = first_nz;
+        int lj = h_last != 0 ? end : last_nz >= 0 ? last_nz : nb - 1;
+        beg = nb;
+        end = lj + 2 < qlen ? lj + 2 : qlen;
+    }
+    __syncwarp();  // the shared buffers are reused by the next call
+    *_qle = max_j + 1; *_tle = max_i + 1; *_gtle = max_ie + 1; *_gscore = gscore; *_max_off = max_off;
+    return max;
+}
+
+// One alignment region (mem_alnreg_t, the fields set by mem_chain2aln), as columns
+struct Regs {
+    long long *rb, *re;
+    int *qb, *qe, *rid, *score, *truesc, *w, *seedcov, *seedlen0, *chain;
+    float* frac_rep;
+};
+
+#define MAX_BAND_TRY 2
+
+// mem_chain2aln (bwamem.c) over all chains of a read, one warp per read: the lanes run the same steps,
+// share the DP of ksw_extend2 (ksw_extend2_warp), and lane 0 writes. Chains of read r: cstart[r] :
+// cstart[r+1]; seeds of chain c: seed_start[c] : seed_start[c+1]. Regions of read r go to slots
+// rstart[r] ... (as many as its seeds at most); n_reg[r] counts them. srt: scratch, one per seed.
+// A one-thread-per-read version (git history) ran 4x slower on 150 bp reads: the DPs of the 32
+// reads of a warp differ in size, and the DP row sat in local memory. Chains of read r:
+// cstart[r] : cstart[r+1]; seeds of chain c: seed_start[c] : seed_start[c+1]. Regions of read r go
+// to slots rstart[r] ... (as many as its seeds at most); n_reg[r] counts them. srt: scratch, one per seed.
+extern "C" __global__ void extend_chains_warp(int n_reads, const unsigned char* seqs, const long long* off,
+                                         const int* lens, const long long* cstart, const int* crid,
+                                         const float* cfrac, const long long* seed_start, const long long* srbeg,
+                                         const int* sqbeg, const int* slen, const unsigned char* pac,
+                                         long long l_pac, const long long* ctg_off, const long long* ctg_len,
+                                         int n_ctg, const signed char* mat, const int* iopt,
+                                         unsigned long long* srt_all, const long long* rstart, long long* o_rb,
+                                         long long* o_re, int* o_qb, int* o_qe, int* o_rid, int* o_score,
+                                         int* o_truesc, int* o_w, int* o_seedcov, int* o_seedlen0, int* o_chain,
+                                         float* o_frac_rep, int* n_reg, int ref_cap) {
+    extern __shared__ __align__(16) unsigned char shared_all[];
+    // this warp's shared memory: reference rows, the DP row (eh), the query
+    unsigned char* base = shared_all + (threadIdx.x >> 5) * (ref_cap + 8 * (MAX_LEN + 1) + MAX_LEN + 16);
+    WarpDp tref;
+    tref.tref = base;
+    tref.eh_h = (int*)(base + ref_cap);
+    tref.eh_e = tref.eh_h + MAX_LEN + 1;
+    tref.q = (unsigned char*)(tref.eh_e + MAX_LEN + 1);
+    long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (gw >= n_reads) return;  // whole warps
+    int r = (int)gw;
+    Opt o;
+    for (int i = 0; i < 30; ++i) o.mat[i] = i < 25 ? mat[i] : 0;
+    o.a = iopt[0]; o.o_del = iopt[1]; o.e_del = iopt[2]; o.o_ins = iopt[3]; o.e_ins = iopt[4];
+    o.w = iopt[5]; o.pen_clip5 = iopt[6]; o.pen_clip3 = iopt[7]; o.zdrop = iopt[8];
+    Regs out;
+    out.rb = o_rb; out.re = o_re; out.qb = o_qb; out.qe = o_qe; out.rid = o_rid; out.score = o_score;
+    out.truesc = o_truesc; out.w = o_w; out.seedcov = o_seedcov; out.seedlen0 = o_seedlen0;
+    out.chain = o_chain; out.frac_rep = o_frac_rep;
+    const unsigned char* query = seqs + off[r];
+    int l_query = lens[r];
+    long long r0 = rstart[r];
+    int nreg = 0;
+    for (long long c = cstart[r]; c < cstart[r + 1]; ++c) {
+        long long s0 = seed_start[c];
+        int n = (int)(seed_start[c + 1] - s0);
+        if (n == 0) continue;
+        const long long* rbeg = srbeg + s0;
+        const int* qbeg = sqbeg + s0;
+        const int* len = slen + s0;
+        // the max possible span
+        long long rmax0 = l_pac << 1, rmax1 = 0;
+        for (int i = 0; i < n; ++i) {
+            long long b = rbeg[i] - (qbeg[i] + cal_max_gap(o, qbeg[i]));
+            int rest = l_query - qbeg[i] - len[i];
+            long long e = rbeg[i] + len[i] + (rest + cal_max_gap(o, rest));
+            rmax0 = rmax0 < b ? rmax0 : b;
+            rmax1 = rmax1 > e ? rmax1 : e;
+        }
+        rmax0 = rmax0 > 0 ? rmax0 : 0;
+        rmax1 = rmax1 < l_pac << 1 ? rmax1 : l_pac << 1;
+        if (rmax0 < l_pac && l_pac < rmax1) {
+            if (rbeg[0] < l_pac) rmax1 = l_pac;
+            else rmax0 = l_pac;
+        }
+        {  // bns_fetch_seq: clip to the contig of the first seed
+            long long mid = rbeg[0];
+            int is_rev = mid >= l_pac;
+            int rid = pos2rid(ctg_off, n_ctg, l_pac, depos(l_pac, mid));
+            long long far_beg = ctg_off[rid], far_end = far_beg + ctg_len[rid];
+            if (is_rev) {
+                long long t = far_beg;
+                far_beg = (l_pac << 1) - far_end;
+                far_end = (l_pac << 1) - t;
+            }
+            rmax0 = rmax0 > far_beg ? rmax0 : far_beg;
+            rmax1 = rmax1 < far_end ? rmax1 : far_end;
+        }
+        // seeds by score (= length here), then index: srt = score << 32 | i, sorted ascending
+        unsigned long long* srt = srt_all + s0;
+        if (lane == 0)
+            for (int i = 0; i < n; ++i) {
+                unsigned long long v = (unsigned long long)len[i] << 32 | (unsigned)i;
+                int j = i - 1;
+                while (j >= 0 && srt[j] > v) { srt[j + 1] = srt[j]; --j; }
+                srt[j + 1] = v;
+            }
+        __syncwarp();
+        for (int k = n - 1; k >= 0; --k) {
+            int si = (int)(unsigned)srt[k];
+            long long s_rbeg = rbeg[si];
+            int s_qbeg = qbeg[si], s_len = len[si];
+            int i;
+            for (i = 0; i < nreg; ++i) {  // test whether extension has been made before
+                long long p = r0 + i;
+                if (s_rbeg < out.rb[p] || s_rbeg + s_len > out.re[p] || s_qbeg < out.qb[p] ||
+                    s_qbeg + s_len > out.qe[p])
+                    continue;  // not fully contained
+                if (s_len - out.seedlen0[p] > .1 * l_query) continue;
+                int qd = s_qbeg - out.qb[p];
+                long long rd = s_rbeg - out.rb[p];
+                int max_gap = cal_max_gap(o, (int)(qd < rd ? qd : rd));
+                int w = max_gap < out.w[p] ? max_gap : out.w[p];
+                if (qd - rd < w && rd - qd < w) break;
+                qd = out.qe[p] - (s_qbeg + s_len);
+                rd = out.re[p] - (s_rbeg + s_len);
+                max_gap = cal_max_gap(o, (int)(qd < rd ? qd : rd));
+                w = max_gap < out.w[p] ? max_gap : out.w[p];
+                if (qd - rd < w && rd - qd < w) break;
+            }
+            if (i < nreg) {  // (almost) contained in an existing alignment: check overlapping seeds
+                for (i = k + 1; i < n; ++i) {
+                    if (srt[i] == 0) continue;
+                    int ti = (int)(unsigned)srt[i];
+                    long long t_rbeg = rbeg[ti];
+                    int t_qbeg = qbeg[ti], t_len = len[ti];
+                    if (t_len < s_len * .95) continue;
+                    if (s_qbeg <= t_qbeg && s_qbeg + s_len - t_qbeg >= s_len >> 2 && t_qbeg - s_qbeg != t_rbeg - s_rbeg)
+                        break;
+                    if (t_qbeg <= s_qbeg && t_qbeg + t_len - s_qbeg >= s_len >> 2 && s_qbeg - t_qbeg != s_rbeg - t_rbeg)
+                        break;
+                }
+                if (i == n) {
+                    __syncwarp();
+                    if (lane == 0) srt[k] = 0;  // extension not performed
+                    __syncwarp();
+                    continue;
+                }
+            }
+            long long p = r0 + nreg++;
+            int aw0 = o.w, aw1 = o.w, score = -1, truesc = -1;
+            long long a_rb, a_re;
+            int a_qb, a_qe, qle, tle, gtle, gscore, max_off;
+            if (s_qbeg) {  // left extension
+                int tlen = (int)(s_rbeg - rmax0);
+                for (i = 0; i < MAX_BAND_TRY; ++i) {
+                    int prev = score;
+                    aw0 = o.w << i;
+                    score = ksw_extend2_warp(s_qbeg, query + s_qbeg - 1, -1, tlen, pac, l_pac, s_rbeg - 1, -1, o, aw0,
+                                             o.pen_clip5, s_len * o.a, &qle, &tle, &gtle, &gscore, &max_off, tref);
+                    if (score == prev || max_off < (aw0 >> 1) + (aw0 >> 2)) break;
+                }
+                if (gscore <= 0 || gscore <= score - o.pen_clip5) {
+                    a_qb = s_qbeg - qle; a_rb = s_rbeg - tle; truesc = score;
+                } else {
+                    a_qb = 0; a_rb = s_rbeg - gtle; truesc = gscore;
+                }
+            } else {
+                score = truesc = s_len * o.a; a_qb = 0; a_rb = s_rbeg;
+            }
+            if (s_qbeg + s_len != l_query) {  // right extension
+                int qe = s_qbeg + s_len, sc0 = score;
+                long long re = s_rbeg + s_len - rmax0;
+                int tlen = (int)(rmax1 - rmax0 - re);
+                for (i = 0; i < MAX_BAND_TRY; ++i) {
+                    int prev = score;
+                    aw1 = o.w << i;
+                    score = ksw_extend2_warp(l_query - qe, query + qe, 1, tlen, pac, l_pac, rmax0 + re, 1, o, aw1,
+                                             o.pen_clip3, sc0, &qle, &tle, &gtle, &gscore, &max_off, tref);
+                    if (score == prev || max_off < (aw1 >> 1) + (aw1 >> 2)) break;
+                }
+                if (gscore <= 0 || gscore <= score - o.pen_clip3) {
+                    a_qe = qe + qle; a_re = rmax0 + re + tle; truesc += score - sc0;
+                } else {
+                    a_qe = l_query; a_re = rmax0 + re + gtle; truesc += gscore - sc0;
+                }
+            } else {
+                a_qe = l_query; a_re = s_rbeg + s_len;
+            }
+            int seedcov = 0;
+            for (i = 0; i < n; ++i)
+                if (qbeg[i] >= a_qb && qbeg[i] + len[i] <= a_qe && rbeg[i] >= a_rb && rbeg[i] + len[i] <= a_re)
+                    seedcov += len[i];
+            if (lane == 0) {
+                out.rb[p] = a_rb; out.re[p] = a_re; out.qb[p] = a_qb; out.qe[p] = a_qe;
+                out.rid[p] = crid[c]; out.score[p] = score; out.truesc[p] = truesc;
+                out.w[p] = aw0 > aw1 ? aw0 : aw1; out.seedcov[p] = seedcov; out.seedlen0[p] = s_len;
+                out.frac_rep[p] = cfrac[c]; out.chain[p] = (int)c;
+            }
+            __syncwarp();
+        }
+    }
+    if (lane == 0) n_reg[r] = nreg;
+}
 """
 
 

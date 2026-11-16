@@ -14,6 +14,7 @@ import time
 import cupy as cp
 
 from cubwa.chain import chain_reads, filter_chains
+from cubwa.extend import extend_chains
 from cubwa.fastq import read_groups
 from cubwa.index import BwaIndex
 from cubwa.seeds import collect_intervals
@@ -40,7 +41,8 @@ def main():
     n_reads = n_seeds = 0
     n_chains = 0
     n_kept = 0
-    t_read = t_seed = t_chain = t_flt = 0.0
+    n_regions = 0
+    t_read = t_seed = t_chain = t_flt = t_ext = 0.0
     peak = pool.used_bytes()
     batches = read_groups(a.r1, a.r2, chunk_size=a.K, group_bases=a.group)
     warm = True
@@ -52,7 +54,8 @@ def main():
             break
         if warm:  # compile the kernels outside the timing
             w = collect_intervals(idx, b.codes[: int(b.offsets[1])], b.offsets[:1], b.lengths[:1])
-            filter_chains(chain_reads(idx, w, b.lengths[:1]), b.lengths[:1])
+            k = filter_chains(chain_reads(idx, w, b.lengths[:1]), b.lengths[:1])
+            extend_chains(idx, b.codes, b.offsets[:1], b.lengths[:1], k)
             warm = False
         cp.cuda.Device().synchronize()
         t = time.perf_counter()
@@ -69,11 +72,17 @@ def main():
         cp.cuda.Device().synchronize()
         t_flt += time.perf_counter() - t
         n_kept += len(kept)
+        t = time.perf_counter()
+        rg = extend_chains(idx, b.codes, b.offsets, b.lengths, kept)
+        cp.cuda.Device().synchronize()
+        t_ext += time.perf_counter() - t
+        n_regions += len(rg)
+        peak = max(peak, pool.used_bytes(), pool.total_bytes())
         peak = max(peak, pool.used_bytes(), pool.total_bytes())
         peak = max(peak, pool.used_bytes(), pool.total_bytes())
         n_reads += len(b)
         n_seeds += len(iv)
-        del iv, ch, kept
+        del iv, ch, kept, rg
 
     rec = {
         "name": a.name,
@@ -89,6 +98,7 @@ def main():
             },
             "chaining": {"s": round(t_chain, 3), "reads_per_s": round(n_reads / t_chain), "chains": n_chains},
             "filtering": {"s": round(t_flt, 3), "reads_per_s": round(n_reads / t_flt), "chains_left": n_kept},
+            "extension": {"s": round(t_ext, 3), "reads_per_s": round(n_reads / t_ext), "regions": n_regions},
         },
         "peak_gpu_pool_gib": round(peak / 2**30, 2),
     }
