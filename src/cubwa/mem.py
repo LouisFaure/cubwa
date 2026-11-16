@@ -40,7 +40,30 @@ def mem(
     group_bases: int = 100_000_000,
     level: int = 2,
 ) -> None:
-    """Align reads (paired when r2 is given) and write a BAM file, with the records of bwa mem."""
+    """Align reads (paired when r2 is given) and write a BAM file, with the records of bwa mem.
+
+    Parameters
+    ----------
+    index
+        Prefix of an index built by ``bwa index``, or an index already loaded with
+        :meth:`BwaIndex.load <cubwa.index.BwaIndex.load>`, to align several samples without loading it again.
+    r1
+        FASTQ file of the reads, or of read 1 (gzipped or not).
+    out
+        BAM file to write. The records are those of ``bwa mem`` 0.7.19, in input order.
+    r2
+        FASTQ file of read 2, for pairs.
+    opt
+        Options of bwa mem. Only ``chunk_size`` (``-K``) may differ from bwa's defaults.
+    rg_line
+        Read group header line, as bwa's ``-R`` (``@RG\\tID:foo\\tSM:bar``). Every record gets its ``RG`` tag.
+    pg_line
+        ``@PG`` header line.
+    group_bases
+        Bases aligned at once on the GPU. Smaller groups take less GPU memory; the output is the same.
+    level
+        Compression level of the BGZF blocks.
+    """
     import cupy as cp
 
     opt = opt or MemOptions()

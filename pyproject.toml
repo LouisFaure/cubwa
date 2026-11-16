@@ -31,6 +31,15 @@ optional-dependencies.rapids-cu12 = [
 
 [dependency-groups]
 dev = [ "ruff>=0.17" ]
+docs = [
+  "myst-parser>=4",
+  "numpy>=2",
+  "scverse-doc[theme]>=0.5.1 ; python_full_version >= '3.12'",
+  "sphinx>=8.2",
+  "sphinx-argparse>=0.6",
+  "sphinx-copybutton>=0.5.2",
+  "sphinx-design>=0.6",
+]
 bench = [
   "nvidia-ml-py>=12",
   "psutil>=6",

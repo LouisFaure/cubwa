@@ -7,7 +7,11 @@ from dataclasses import dataclass
 
 @dataclass
 class MemOptions:
-    """The options of ``bwa mem`` 0.7.19 that cubwa implements, with bwa's defaults."""
+    """The options of ``bwa mem`` 0.7.19 that cubwa implements, with bwa's defaults.
+
+    The names are those of bwa's ``mem_opt_t``. The output is checked against bwa with these defaults, apart from
+    ``chunk_size`` (``-K``, bases per batch).
+    """
 
     a: int = 1  # match score
     b: int = 4  # mismatch penalty

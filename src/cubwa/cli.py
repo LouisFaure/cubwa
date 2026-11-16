@@ -18,7 +18,8 @@ def _mem(a) -> None:
     mem(a.index, a.reads1, a.output, r2=a.reads2, opt=opt, rg_line=a.R, pg_line=pg, group_bases=a.group, level=a.level)
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """The parser of the cubwa command (also read by the docs)."""
     p = argparse.ArgumentParser(prog="cubwa", description="Align short reads on the GPU, as bwa mem 0.7.19 does.")
     p.add_argument("--version", action="version", version=f"cubwa {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
@@ -39,7 +40,11 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--group", type=int, default=100_000_000, help="bases the GPU aligns at once")
     m.add_argument("--level", type=int, default=2, help="BGZF compression level")
     m.set_defaults(func=_mem)
-    a = p.parse_args(argv)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = build_parser().parse_args(argv)
     a.func(a)
 
 

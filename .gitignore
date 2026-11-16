@@ -9,3 +9,5 @@ tests/data/generated/
 tests/oracle/stages
 benchmarks/work/
 tests/oracle/libksw.so
+docs/_build/
+docs/generated/
