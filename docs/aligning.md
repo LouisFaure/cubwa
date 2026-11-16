@@ -46,10 +46,9 @@ each read followed by its mate with the same name.
 ## Reads from SRA
 
 cubwa reads FASTQ from pipes, so a run can be aligned while it downloads,
-with no FASTQ on disk.
-
-[ffq](https://github.com/pachterlab/ffq) finds the FASTQ files of a run on
-ENA, which `curl` then streams:
+with no FASTQ on disk. The recommended way is to find the FASTQ files of
+the run on ENA with [ffq](https://github.com/pachterlab/ffq), and stream
+them with `curl`:
 
 ```bash
 ffq --ftp ERR194147 | jq -r '.[] | select(.filetype == "fastq") | .url'
@@ -63,23 +62,16 @@ cubwa mem GRCh38/genome.fa \
     <(curl -s $ENA/ERR194147_2.fastq.gz) -o ERR194147.bam
 ```
 
-The SRA Toolkit streams the pairs of a run interleaved, for `-p`:
+A download cut short stops cubwa with an error, as the gzip stream ends
+early. To align a run more than once, or one that ENA does not have,
+download it first with the SRA Toolkit:
 
 ```bash
-cubwa mem -p GRCh38/genome.fa \
-    <(fastq-dump --split-spot --stdout ERR194147) -o ERR194147.bam
-```
-
-or writes them to two files first:
-
-```bash
+prefetch ERR194147
 fasterq-dump --split-3 ERR194147 -O fq/
 cubwa mem GRCh38/genome.fa fq/ERR194147_1.fastq fq/ERR194147_2.fastq \
     -o ERR194147.bam
 ```
-
-With `-p`, bwa aligns a read without a mate as single-end. cubwa does not
-yet, and stops at the first such read: every read must have its mate.
 
 ## Output
 
