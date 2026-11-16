@@ -1,8 +1,8 @@
 """Simulate paired-end reads from a FASTA, with the cases bwa mem treats specially.
 
 Pairs come with substitutions, short indels and a few Ns. A share of the pairs
-are chimeric (two loci in one read, for SA tags), unmapped (random sequence),
-or have a mate on another contig. The output depends only on the seed.
+are chimeric (two loci in one read, for SA tags), have a long indel in the
+first read, are unmapped (random sequence), or have a mate on another contig. The output depends only on the seed.
 """
 
 from __future__ import annotations
@@ -87,6 +87,12 @@ def simulate(fasta, n_pairs, read_len, seed):
             if kind < 0.08:  # chimeric first read: split between two loci
                 cut = int(rng.integers(40, read_len - 40))
                 a = a[:cut] + fragment(seqs, names, lengths, rng, read_len - cut)
+            elif kind < 0.12:  # a long deletion or insertion in the first read (patched regions, CIGAR gaps)
+                cut = int(rng.integers(30, read_len - 30))
+                if rng.random() < 0.6:
+                    a = f[:cut] + f[cut + int(rng.integers(20, 81)) :]
+                else:
+                    a = f[:cut] + "".join(rng.choice(list("ACGT"), int(rng.integers(10, 31)))) + f[cut:]
         a = mutate(a, rng)[:read_len]
         b = mutate(b, rng)[:read_len]
         r1s.append((f"r{i}", a))

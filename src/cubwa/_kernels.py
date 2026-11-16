@@ -510,15 +510,16 @@ extern "C" __global__ void chain_reads(int n_reads, const int* lens, const long 
 
 // ------------------------------------------------------------------ chain filtering (mem_chain_flt)
 
-// ksort.h of bwa on an array of chain indices, lt(a, b) = w[a] > w[b] (KSORT_INIT(mem_flt, ...))
-__device__ __forceinline__ bool flt_lt(const int* w, int a, int b) { return w[a] > w[b]; }
-
-__device__ void flt_insertsort(int* a, int s, int t, const int* w) {
+// ksort.h of bwa (ks_introsort with its comb sort and insertion sort), on any element type: bwa's
+// sorts are not stable, so ties come out as in bwa only with the same algorithm.
+template <typename T, typename Lt>
+__device__ void ks_insertsort(T* a, int s, int t, Lt lt) {
     for (int i = s + 1; i < t; ++i)
-        for (int j = i; j > s && flt_lt(w, a[j], a[j - 1]); --j) { int x = a[j]; a[j] = a[j - 1]; a[j - 1] = x; }
+        for (int j = i; j > s && lt(a[j], a[j - 1]); --j) { T x = a[j]; a[j] = a[j - 1]; a[j - 1] = x; }
 }
 
-__device__ void flt_combsort(int n, int* a, const int* w) {
+template <typename T, typename Lt>
+__device__ void ks_combsort(int n, T* a, Lt lt) {
     const double shrink_factor = 1.2473309501039786540366528676643;
     int do_swap;
     long long gap = n;
@@ -530,17 +531,18 @@ __device__ void flt_combsort(int n, int* a, const int* w) {
         do_swap = 0;
         for (long long i = 0; i < n - gap; ++i) {
             long long j = i + gap;
-            if (flt_lt(w, a[j], a[i])) { int x = a[i]; a[i] = a[j]; a[j] = x; do_swap = 1; }
+            if (lt(a[j], a[i])) { T x = a[i]; a[i] = a[j]; a[j] = x; do_swap = 1; }
         }
     } while (do_swap || gap > 2);
-    if (gap != 1) flt_insertsort(a, 0, n, w);
+    if (gap != 1) ks_insertsort(a, 0, n, lt);
 }
 
 #define KS_STACK 128
-__device__ void flt_introsort(int n, int* a, const int* w) {
+template <typename T, typename Lt>
+__device__ void ks_introsort(int n, T* a, Lt lt) {
     if (n < 1) return;
     if (n == 2) {
-        if (flt_lt(w, a[1], a[0])) { int x = a[0]; a[0] = a[1]; a[1] = x; }
+        if (lt(a[1], a[0])) { T x = a[0]; a[0] = a[1]; a[1] = x; }
         return;
     }
     int d;
@@ -551,23 +553,23 @@ __device__ void flt_introsort(int n, int* a, const int* w) {
     for (;;) {
         if (s < t) {
             if (--d == 0) {
-                flt_combsort(t - s + 1, a + s, w);
+                ks_combsort(t - s + 1, a + s, lt);
                 t = s;
                 continue;
             }
             int i = s, j = t, k = i + ((j - i) >> 1) + 1;
-            if (flt_lt(w, a[k], a[i])) {
-                if (flt_lt(w, a[k], a[j])) k = j;
-            } else k = flt_lt(w, a[j], a[i]) ? i : j;
-            int rp = a[k];
-            if (k != t) { int x = a[k]; a[k] = a[t]; a[t] = x; }
+            if (lt(a[k], a[i])) {
+                if (lt(a[k], a[j])) k = j;
+            } else k = lt(a[j], a[i]) ? i : j;
+            T rp = a[k];
+            if (k != t) { T x = a[k]; a[k] = a[t]; a[t] = x; }
             for (;;) {
-                do ++i; while (flt_lt(w, a[i], rp));
-                do --j; while (i <= j && flt_lt(w, rp, a[j]));
+                do ++i; while (lt(a[i], rp));
+                do --j; while (i <= j && lt(rp, a[j]));
                 if (j <= i) break;
-                int x = a[i]; a[i] = a[j]; a[j] = x;
+                T x = a[i]; a[i] = a[j]; a[j] = x;
             }
-            { int x = a[i]; a[i] = a[t]; a[t] = x; }
+            { T x = a[i]; a[i] = a[t]; a[t] = x; }
             if (i - s > t - i) {
                 if (i - s > 16) { st_l[top] = s; st_r[top] = i - 1; st_d[top] = d; ++top; }
                 s = t - i > 16 ? i + 1 : t;
@@ -577,7 +579,7 @@ __device__ void flt_introsort(int n, int* a, const int* w) {
             }
         } else {
             if (top == 0) {
-                flt_insertsort(a, 0, n, w);
+                ks_insertsort(a, 0, n, lt);
                 return;
             }
             --top; s = st_l[top]; t = st_r[top]; d = st_d[top];
@@ -637,7 +639,7 @@ extern "C" __global__ void filter_chains(int n_reads, const long long* cstart, c
         int k = 0;
         for (int i = 0; i < n; ++i)
             if (w[i] >= min_chain_weight) a[k++] = i;
-        flt_introsort(k, a, w);
+        ks_introsort(k, a, [w](int x, int y) { return w[x] > w[y]; });  // KSORT_INIT(mem_flt, ...)
         chains[0] = k;  // pass the count through memory
     }
     __syncwarp();
@@ -1059,6 +1061,205 @@ extern "C" __global__ void extend_chains_warp(int n_reads, const unsigned char* 
         }
     }
     if (lane == 0) n_reg[r] = nreg;
+}
+
+// ------------------------------------------------------------------ regions after extension
+
+// mem_alnreg_t; cubwa.finalize.REG_DTYPE has the same layout
+struct Reg {
+    long long rb, re;
+    int qb, qe, rid, score, truesc, sub, alt_sc, csub, sub_n, w, seedcov, secondary, secondary_all, seedlen0;
+    int n_comp, is_alt;
+    float frac_rep;
+    int pad;
+    unsigned long long hash;
+};
+
+#define MINUS_INF (-0x40000000)
+
+// ksw_global2 without the backtrack: the score of the banded global alignment of q[0, qlen) and t[0, tlen)
+__device__ int ksw_global2_score(int qlen, const unsigned char* q, int tlen, const unsigned char* t, const Opt& o,
+                                 int w, int* eh_h, int* eh_e) {
+    int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins;
+    eh_h[0] = 0; eh_e[0] = MINUS_INF;
+    int j;
+    for (j = 1; j <= qlen && j <= w; ++j) { eh_h[j] = -(o.o_ins + o.e_ins * j); eh_e[j] = MINUS_INF; }
+    for (; j <= qlen; ++j) eh_h[j] = eh_e[j] = MINUS_INF;
+    for (int i = 0; i < tlen; ++i) {
+        int f = MINUS_INF, h1, beg, end;
+        const signed char* mrow = o.mat + t[i] * 5;
+        beg = i > w ? i - w : 0;
+        end = i + w + 1 < qlen ? i + w + 1 : qlen;
+        h1 = beg == 0 ? -(o.o_del + o.e_del * (i + 1)) : MINUS_INF;
+        for (j = beg; j < end; ++j) {
+            int h, m = eh_h[j], e = eh_e[j], x;
+            eh_h[j] = h1;
+            m += mrow[q[j]];
+            h = m >= e ? m : e;
+            h = h >= f ? h : f;
+            h1 = h;
+            x = m - oe_del;
+            e -= o.e_del;
+            e = e > x ? e : x;
+            eh_e[j] = e;
+            x = m - oe_ins;
+            f -= o.e_ins;
+            f = f > x ? f : x;
+        }
+        eh_h[end] = h1; eh_e[end] = MINUS_INF;
+    }
+    return eh_h[qlen];
+}
+
+#define PATCH_CAP (MAX_LEN + 1024)  // reference span of a patch: the merged query and a few band widths
+
+// bwa_gen_cigar2 for the score only (no CIGAR, no NM). qbuf and rbuf: room for l_query and PATCH_CAP bases.
+// Returns -1 when the span does not fit in rbuf.
+__device__ int gen_cigar_score(const Opt& o, int w_, long long l_pac, const unsigned char* pac, int l_query,
+                               const unsigned char* query, long long rb, long long re, unsigned char* qbuf,
+                               unsigned char* rbuf, int* eh_h, int* eh_e, int* score) {
+    if (l_query <= 0 || rb >= re || (rb < l_pac && re > l_pac)) return 0;  // score left unset, as bwa
+    long long rlen = re - rb;
+    if (rlen > PATCH_CAP) return -1;
+    // bns_get_seq, then both reversed on the reverse strand (indels at the leftmost position)
+    int rev = rb >= l_pac;
+    for (long long k = 0; k < rlen; ++k) {
+        unsigned char b = (unsigned char)ref_base(pac, l_pac, rb + k);
+        rbuf[rev ? rlen - 1 - k : k] = b;
+    }
+    for (int k = 0; k < l_query; ++k) qbuf[rev ? l_query - 1 - k : k] = query[k];
+    if (l_query == rlen && w_ == 0) {
+        int sc = 0;
+        for (int k = 0; k < l_query; ++k) sc += o.mat[rbuf[k] * 5 + qbuf[k]];
+        *score = sc;
+    } else {
+        int max_ins = (int)((double)(((l_query + 1) >> 1) * o.mat[0] - o.o_ins) / o.e_ins + 1.);
+        int max_del = (int)((double)(((l_query + 1) >> 1) * o.mat[0] - o.o_del) / o.e_del + 1.);
+        int max_gap = max_ins > max_del ? max_ins : max_del;
+        max_gap = max_gap > 1 ? max_gap : 1;
+        int d = (int)rlen - l_query;
+        d = d < 0 ? -d : d;
+        int w = (max_gap + d + 1) >> 1;
+        w = w < w_ ? w : w_;
+        int min_w = d + 3;
+        w = w > min_w ? w : min_w;
+        *score = ksw_global2_score(l_query, qbuf, (int)rlen, rbuf, o, w, eh_h, eh_e);
+    }
+    return 1;
+}
+
+#define PATCH_MAX_R_BW 0.05f
+#define PATCH_MIN_SC_RATIO 0.90f
+
+// mem_patch_reg: the score of a and b merged by a global alignment, 0 if they should not be merged
+__device__ int patch_reg(const Opt& o, long long l_pac, const unsigned char* pac, const unsigned char* query,
+                         const Reg& a, const Reg& b, int* _w, unsigned char* qbuf, unsigned char* rbuf, int* eh_h,
+                         int* eh_e) {
+    if (a.rb < l_pac && b.rb >= l_pac) return 0;
+    if (a.qb >= b.qb || a.qe >= b.qe || a.re >= b.re) return 0;
+    int w = (int)((a.re - b.rb) - (a.qe - b.qb));
+    w = w > 0 ? w : -w;
+    double r = (double)(a.re - b.rb) / (b.re - a.rb) - (double)(a.qe - b.qb) / (b.qe - a.qb);
+    r = r > 0. ? r : -r;
+    if (a.re < b.rb || a.qe < b.qb) {
+        if (w > o.w << 1 || r >= PATCH_MAX_R_BW) return 0;
+    } else if (w > o.w << 2 || r >= PATCH_MAX_R_BW * 2) return 0;
+    w += a.w + b.w;
+    w = w < o.w << 2 ? w : o.w << 2;
+    int score = 0;  // bwa leaves it uninitialised when bwa_gen_cigar2 rejects the span; that cannot happen here
+    if (gen_cigar_score(o, w, l_pac, pac, b.qe - a.qb, query + a.qb, a.rb, b.re, qbuf, rbuf, eh_h, eh_e, &score) < 0)
+        return -1;
+    int q_s = (int)((double)(b.qe - a.qb) / ((b.qe - b.qb) + (a.qe - a.qb)) * (b.score + a.score) + .499);
+    int r_s = (int)((double)(b.re - a.rb) / ((b.re - b.rb) + (a.re - a.rb)) * (b.score + a.score) + .499);
+    if ((double)score / (q_s > r_s ? q_s : r_s) < PATCH_MIN_SC_RATIO) return 0;
+    *_w = w;
+    return score;
+}
+
+// mem_sort_dedup_patch on a[0, n); query 0 turns patching off (as with bns = pac = query = 0 in bwa)
+__device__ int sort_dedup_patch(const Opt& o, int max_chain_gap, float mask_level_redun, long long l_pac,
+                                const unsigned char* pac, const unsigned char* query, int n, Reg* a,
+                                unsigned char* qbuf, unsigned char* rbuf, int* eh_h, int* eh_e) {
+    if (n <= 1) return n;
+    ks_introsort(n, a, [](const Reg& x, const Reg& y) { return x.re < y.re; });  // mem_ars2: by end
+    for (int i = 0; i < n; ++i) a[i].n_comp = 1;
+    for (int i = 1; i < n; ++i) {
+        Reg* p = &a[i];
+        if (p->rid != a[i - 1].rid || p->rb >= a[i - 1].re + max_chain_gap) continue;
+        for (int j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + max_chain_gap; --j) {
+            Reg* q = &a[j];
+            if (q->qe == q->qb) continue;  // a[j] has been excluded
+            long long orr = q->re - p->rb;
+            long long oq = q->qb < p->qb ? q->qe - p->qb : p->qe - q->qb;
+            long long mr = q->re - q->rb < p->re - p->rb ? q->re - q->rb : p->re - p->rb;
+            long long mq = q->qe - q->qb < p->qe - p->qb ? q->qe - q->qb : p->qe - p->qb;
+            int score, w;
+            if (orr > mask_level_redun * mr && oq > mask_level_redun * mq) {  // one of the hits is redundant
+                if (p->score < q->score) {
+                    p->qe = p->qb;
+                    break;
+                } else q->qe = q->qb;
+            } else if (query && q->rb < p->rb &&
+                       (score = patch_reg(o, l_pac, pac, query, *q, *p, &w, qbuf, rbuf, eh_h, eh_e)) != 0) {
+                if (score < 0) return -1;  // the patch did not fit
+                p->n_comp += q->n_comp + 1;
+                p->seedcov = p->seedcov > q->seedcov ? p->seedcov : q->seedcov;
+                p->sub = p->sub > q->sub ? p->sub : q->sub;
+                p->csub = p->csub > q->csub ? p->csub : q->csub;
+                p->qb = q->qb; p->rb = q->rb;
+                p->truesc = p->score = score;
+                p->w = w;
+                q->qb = q->qe;
+            }
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < n; ++i)
+        if (a[i].qe > a[i].qb) {
+            if (m != i) a[m++] = a[i];
+            else ++m;
+        }
+    n = m;
+    ks_introsort(n, a, [](const Reg& x, const Reg& y) {  // mem_ars
+        return x.score > y.score || (x.score == y.score && (x.rb < y.rb || (x.rb == y.rb && x.qb < y.qb)));
+    });
+    for (int i = 1; i < n; ++i)
+        if (a[i].score == a[i - 1].score && a[i].rb == a[i - 1].rb && a[i].qb == a[i - 1].qb) a[i].qe = a[i].qb;
+    m = 1;
+    for (int i = 1; i < n; ++i)
+        if (a[i].qe > a[i].qb) {
+            if (m != i) a[m++] = a[i];
+            else ++m;
+        }
+    return m;
+}
+
+__device__ void load_opt(Opt& o, const signed char* mat, const int* iopt) {
+    for (int i = 0; i < 30; ++i) o.mat[i] = i < 25 ? mat[i] : 0;
+    o.a = iopt[0]; o.o_del = iopt[1]; o.e_del = iopt[2]; o.o_ins = iopt[3]; o.e_ins = iopt[4];
+    o.w = iopt[5]; o.pen_clip5 = iopt[6]; o.pen_clip3 = iopt[7]; o.zdrop = iopt[8];
+}
+
+// The end of mem_align1_core for one read per thread: mem_sort_dedup_patch, then ALT marking.
+// Regions of read r: regs[rstart[r] : rstart[r] + n_reg[r]]; n_reg[r] is updated. err is set when a
+// patch spans more reference than PATCH_CAP.
+extern "C" __global__ void dedup_regions(int n_reads, const unsigned char* seqs, const long long* off,
+                                         const long long* rstart, int* n_reg, Reg* regs, const unsigned char* pac,
+                                         long long l_pac, const unsigned char* ctg_alt, const signed char* mat,
+                                         const int* iopt, int max_chain_gap, float mask_level_redun, int* err) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_reads) return;
+    Opt o;
+    load_opt(o, mat, iopt);
+    Reg* a = regs + rstart[r];
+    int n = n_reg[r];
+    int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
+    unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
+    n = sort_dedup_patch(o, max_chain_gap, mask_level_redun, l_pac, pac, seqs + off[r], n, a, qbuf, rbuf, eh_h, eh_e);
+    if (n < 0) { atomicExch(err, 1); n = 0; }
+    for (int i = 0; i < n; ++i)
+        if (a[i].rid >= 0 && ctg_alt[a[i].rid]) a[i].is_alt = 1;
+    n_reg[r] = n;
 }
 """
 
