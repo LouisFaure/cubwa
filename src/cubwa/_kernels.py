@@ -3390,12 +3390,13 @@ extern "C" __global__ void sw_jobs_warp(int n_list, const int* list, const SwJob
 //   no duplicates, sorted) and no two regions end at the same position: only pairs with b can be redundant, and
 //   every order is unique, so the result is b's own scan back and the scans that reach b, without sorting.
 // A dedup of an unchanged deduplicated list changes nothing but n_comp.
-#define RANK_SORT_MAX 2048  // longer lists sort with ks_introsort
+#define RANK_SORT_MAX 65535  // longer lists sort with ks_introsort
 
-struct RescueList {
+struct RescueList {  // qb, qe and score in 16 bits: read lengths stay below 2^15 (see len_bucket)
     long long *rb, *re;
     unsigned long long* key;
-    int *qb, *qe, *score, *rid;
+    int* rid;
+    short *qb, *qe, *score;
     unsigned short *order, *rorder;
     unsigned char* nc1;  // n_comp set to 1 by a dedup
 };
@@ -3403,8 +3404,9 @@ struct RescueList {
 __device__ RescueList rescue_list(unsigned char* sm, int s_cap) {
     RescueList L;
     L.rb = (long long*)sm; L.re = L.rb + s_cap; L.key = (unsigned long long*)(L.re + s_cap);
-    L.qb = (int*)(L.key + s_cap); L.qe = L.qb + s_cap; L.score = L.qe + s_cap; L.rid = L.score + s_cap;
-    L.order = (unsigned short*)(L.rid + s_cap); L.rorder = L.order + s_cap;
+    L.rid = (int*)(L.key + s_cap);
+    L.qb = (short*)(L.rid + s_cap); L.qe = L.qb + s_cap; L.score = L.qe + s_cap;
+    L.order = (unsigned short*)(L.score + s_cap); L.rorder = L.order + s_cap;
     L.nc1 = (unsigned char*)(L.rorder + s_cap);
     return L;
 }
@@ -3469,10 +3471,217 @@ __device__ bool rescue_end_ties(const RescueList& L, int n) {
     return __any_sync(0xffffffffu, tie);
 }
 
-// The rank of each key[t] (t < n) among the n keys, for the warp: out[rank] = val[t]. Returns false when two keys
-// are equal (out is then not a permutation): then the order of an unstable sort depends on how it runs.
-__device__ bool warp_rank_sort(const unsigned long long* key, const unsigned short* val, int n, unsigned short* out) {
+// key[0, n) and val[0, n) sorted together by key, in place, by a bitonic network with ascending comparators only
+// (an element past n counts as the largest key, so its comparators are skipped). Returns false when two keys are
+// equal.
+__device__ bool warp_bitonic_sort(unsigned long long* key, unsigned short* val, int n) {
     int lane = threadIdx.x & 31;
+    int N = 1;
+    while (N < n) N <<= 1;
+    for (int k = 2; k <= N; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            bool mirror = j == k >> 1;  // the first step of a merge compares mirrored halves
+            for (int c = lane; c < N >> 1; c += 32) {
+                int i = ((c & ~(j - 1)) << 1) | (c & (j - 1));  // (c / j) * 2j + c % j, j a power of 2
+                int p = mirror ? i ^ (k - 1) : i + j;
+                if (p < n) {
+                    unsigned long long a = key[i], b = key[p];
+                    if (a > b) {
+                        key[i] = b; key[p] = a;
+                        unsigned short v = val[i]; val[i] = val[p]; val[p] = v;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+    bool tie = false;
+    for (int t = lane; t + 1 < n; t += 32) tie |= key[t] == key[t + 1];
+    return !__any_sync(0xffffffffu, tie);
+}
+
+// ks_combsort of a[s, s + m) (m >= 2) with lt(x, y) = (x >> 16) < (y >> 16), by a warp, to the same arrangement.
+// A pass at gap g > 2 runs once: on each chain of the elements g apart it is one bubble pass, whose carried element
+// is the last one with the largest key so far, a segmented scan. The passes at gap 2 run until nothing moves: each
+// of the two chains ends up sorted stably; the insertion sort after them sorts stably. scratch: m entries.
+__device__ void warp_combsort_hi48(unsigned long long* a, int s, int m, unsigned short* scratch) {
+    int lane = threadIdx.x & 31;
+    auto K = [](unsigned long long x) { return x >> 16; };
+    const double shrink_factor = 1.2473309501039786540366528676643;
+    long long gap = m;
+    while (gap > 2) {
+        gap = (long long)(gap / shrink_factor);
+        if (gap == 9 || gap == 10) gap = 11;
+        if (gap <= 2) break;
+        int g = (int)gap, q = m / g, r = m % g;
+        unsigned long long cv = 0, ce = 0;  // the scan carried from the last lane of the previous chunk
+        int cc = -1;
+        for (int f0 = 0; f0 < m; f0 += 32) {
+            int f = f0 + lane, c, p, len;
+            if (f < r * (q + 1)) { c = f / (q + 1); p = f % (q + 1); len = q + 1; }
+            else { int f1 = f - r * (q + 1); c = r + f1 / q; p = f1 % q; len = q; }
+            bool valid = f < m;
+            int idx = s + c + p * g;
+            unsigned long long e = valid ? a[idx] : 0;
+            unsigned long long v = K(e) << 16 | (unsigned)p, ev = e;
+            for (int d = 1; d < 32; d <<= 1) {  // inclusive max scan within the chain
+                unsigned long long v2 = __shfl_up_sync(0xffffffffu, v, d), e2 = __shfl_up_sync(0xffffffffu, ev, d);
+                int c2 = __shfl_up_sync(0xffffffffu, c, d);
+                if (lane >= d && c2 == c && v2 > v) { v = v2; ev = e2; }
+            }
+            if (cc == c && cv > v) { v = cv; ev = ce; }
+            unsigned long long pe = __shfl_up_sync(0xffffffffu, ev, 1);  // carried at p - 1
+            if (lane == 0) pe = ce;
+            __syncwarp();
+            if (valid && p >= 1) a[idx - g] = K(e) < K(pe) ? e : pe;
+            if (valid && p == len - 1) a[idx] = ev;
+            __syncwarp();
+            cv = __shfl_sync(0xffffffffu, v, 31); ce = __shfl_sync(0xffffffffu, ev, 31);
+            cc = __shfl_sync(0xffffffffu, c, 31);
+        }
+    }
+    // gap 2 until no swap, then the insertion sort: a sort by key and position within each chain gives each element
+    // its place after the gap-2 passes, then a sort by key and that place
+    unsigned long long* b = a + s;
+    for (int x = lane; x < m; x += 32) {
+        scratch[x] = (unsigned short)(b[x] & 0xffff);
+        b[x] = (b[x] & ~0xffffull) | (unsigned)x;
+    }
+    __syncwarp();
+    warp_bitonic_sort(b, scratch, m);
+    int n0 = 0, n1 = 0;  // elements of chains 0 and 1 seen so far
+    for (int x0 = 0; x0 < m; x0 += 32) {
+        int x = x0 + lane;
+        int par = x < m ? (int)(b[x] & 1) : 0;
+        unsigned b1 = __ballot_sync(0xffffffffu, x < m && par == 1), b0 = __ballot_sync(0xffffffffu, x < m && par == 0);
+        unsigned below = (1u << lane) - 1;
+        int rk = par ? n1 + __popc(b1 & below) : n0 + __popc(b0 & below);
+        __syncwarp();
+        if (x < m) b[x] = (b[x] & ~0xffffull) | (unsigned)(2 * rk + par);
+        n0 += __popc(b0); n1 += __popc(b1);
+    }
+    __syncwarp();
+    warp_bitonic_sort(b, scratch, m);
+    for (int x = lane; x < m; x += 32) b[x] = (b[x] & ~0xffffull) | scratch[x];
+    __syncwarp();
+}
+
+// ks_introsort of a[0, n) with lt(x, y) = (x >> 16) < (y >> 16), by a warp, to the same arrangement. Each
+// partition runs in parallel: its left scan stops at the elements not below the pivot, its right scan at the
+// elements not above it, and the k-th stops of the two scans swap while the left one comes first; all the stops
+// can be found on the arrangement before the partition. The insertion sort at the end is stable: a sort by key
+// and position. scratch: n entries. Returns false (a part changed) where bwa turns to comb sort: the caller then
+// runs ks_introsort from the start.
+__device__ bool warp_introsort_hi48(int n, unsigned long long* a, unsigned short* scratch) {
+    int lane = threadIdx.x & 31;
+    auto K = [](unsigned long long x) { return x >> 16; };
+    if (n < 2) return true;
+    if (n == 2) {
+        if (lane == 0 && K(a[1]) < K(a[0])) { unsigned long long x = a[0]; a[0] = a[1]; a[1] = x; }
+        __syncwarp();
+        return true;
+    }
+    int d;
+    for (d = 2; (1ul << d) < (unsigned long)n; ++d);
+    int st_l[KS_STACK], st_r[KS_STACK], st_d[KS_STACK], top = 0;
+    int s = 0, t = n - 1;
+    d <<= 1;
+    for (;;) {
+        if (s < t) {
+            if (--d == 0) {
+                warp_combsort_hi48(a, s, t - s + 1, scratch);
+                t = s;
+                continue;
+            }
+            int i = s, j = t, k = i + ((j - i) >> 1) + 1;
+            if (K(a[k]) < K(a[i])) {
+                if (K(a[k]) < K(a[j])) k = j;
+            } else k = K(a[j]) < K(a[i]) ? i : j;
+            unsigned long long rp = a[k];
+            __syncwarp();
+            if (lane == 0 && k != t) { a[k] = a[t]; a[t] = rp; }
+            __syncwarp();
+            unsigned long long pk = K(rp);
+            // right stops in [s + 1, t - 1], from the top: their positions in scratch, in scan order
+            int nr = 0;
+            for (int y0 = t - 1; y0 > s; y0 -= 32) {
+                int y = y0 - lane;
+                bool st = y > s && K(a[y]) <= pk;
+                unsigned b = __ballot_sync(0xffffffffu, st);
+                if (st) scratch[nr + __popc(b & ((1u << lane) - 1))] = (unsigned short)y;
+                nr += __popc(b);
+            }
+            __syncwarp();
+            // left stops in [s + 1, t], from the bottom: the first one, of rank kk, not before the kk-th right stop
+            int nl = 0, iK = -1, kK = 0;
+            for (int x0 = s + 1; x0 <= t && iK < 0; x0 += 32) {
+                int x = x0 + lane;
+                bool st = x <= t && K(a[x]) >= pk;
+                unsigned b = __ballot_sync(0xffffffffu, st);
+                int kk = nl + __popc(b & ((1u << lane) - 1));  // 0-based rank
+                bool last = st && (kk >= nr || x >= scratch[kk]);
+                unsigned lb = __ballot_sync(0xffffffffu, last);
+                if (lb) {
+                    int w = __ffs(lb) - 1;
+                    iK = __shfl_sync(0xffffffffu, x, w);
+                    kK = __shfl_sync(0xffffffffu, kk, w);
+                }
+                nl += __popc(b);
+            }
+            // the swaps of the stops before rank kK (all on positions the scans pass once)
+            nl = 0;
+            for (int x0 = s + 1; nl < kK; x0 += 32) {
+                int x = x0 + lane;
+                bool st = x <= t && K(a[x]) >= pk;
+                unsigned b = __ballot_sync(0xffffffffu, st);
+                int kk = nl + __popc(b & ((1u << lane) - 1));
+                bool sw = st && kk < kK;
+                unsigned long long u = 0, v = 0;
+                int y = sw ? scratch[kk] : 0;
+                if (sw) { u = a[x]; v = a[y]; }
+                __syncwarp();
+                if (sw) { a[x] = v; a[y] = u; }
+                __syncwarp();
+                nl += __popc(b);
+            }
+            i = kK == 0 ? iK : (iK < scratch[kK - 1] ? iK : scratch[kK - 1]);
+            __syncwarp();
+            if (lane == 0) { unsigned long long x = a[i]; a[i] = a[t]; a[t] = x; }
+            __syncwarp();
+            if (i - s > t - i) {
+                if (i - s > 16) { st_l[top] = s; st_r[top] = i - 1; st_d[top] = d; ++top; }
+                s = t - i > 16 ? i + 1 : t;
+            } else {
+                if (t - i > 16) { st_l[top] = i + 1; st_r[top] = t; st_d[top] = d; ++top; }
+                t = i - s > 16 ? i - 1 : s;
+            }
+        } else {
+            if (top == 0) break;
+            --top; s = st_l[top]; t = st_r[top]; d = st_d[top];
+        }
+    }
+    // the final insertion sort: by key, then position
+    for (int x = lane; x < n; x += 32) {
+        scratch[x] = (unsigned short)(a[x] & 0xffff);
+        a[x] = (a[x] & ~0xffffull) | (unsigned)x;
+    }
+    __syncwarp();
+    warp_bitonic_sort(a, scratch, n);
+    for (int x = lane; x < n; x += 32) a[x] = (a[x] & ~0xffffull) | scratch[x];
+    __syncwarp();
+    return true;
+}
+
+// The order of key[t] (t < n) among the n keys, for the warp: out[rank] = val[t]. Returns false when two keys
+// are equal (out is then not a permutation): then the order of an unstable sort depends on how it runs. Long lists
+// sort with warp_bitonic_sort, which leaves key[0, n) sorted (callers rebuild it).
+__device__ bool warp_rank_sort(unsigned long long* key, const unsigned short* val, int n, unsigned short* out) {
+    int lane = threadIdx.x & 31;
+    if (n > 128) {
+        for (int t = lane; t < n; t += 32) out[t] = val[t];
+        __syncwarp();
+        return warp_bitonic_sort(key, out, n);
+    }
     bool tie = false;
     for (int t = lane; t < n; t += 32) {
         unsigned long long k = key[t];
@@ -3490,8 +3699,9 @@ __device__ bool warp_rank_sort(const unsigned long long* key, const unsigned sho
     return !tie;
 }
 
-// mem_sort_dedup_patch with query = 0 on order[0, n), in full; sets rorder; returns the new n
-__device__ int rescue_dedup_full(const PeCtx& c, RescueList& L, int n) {
+// mem_sort_dedup_patch with query = 0 on order[0, n), in full; sets rorder; returns the new n. ties: two regions
+// of the list are known to end at the same position
+__device__ int rescue_dedup_full(const PeCtx& c, RescueList& L, int n, bool ties = false) {
     int lane = threadIdx.x & 31;
     if (n <= 1) {
         if (n == 1 && lane == 0) L.rorder[0] = L.order[0];
@@ -3510,14 +3720,21 @@ __device__ int rescue_dedup_full(const PeCtx& c, RescueList& L, int n) {
     for (int t = lane; t < n; t += 32) L.key[t] = (unsigned long long)L.re[L.rorder[t]];  // ends only
     __syncwarp();
     unsigned short* tmp = L.order;  // order is rebuilt below
-    bool distinct = n <= RANK_SORT_MAX && warp_rank_sort(L.key, L.rorder, n, tmp);
+    bool distinct = !ties && n <= RANK_SORT_MAX && warp_rank_sort(L.key, L.rorder, n, tmp);  // ties: known to fail
     for (int t = lane; t < n; t += 32) {
         int e = distinct ? tmp[t] : L.rorder[t];
         L.key[t] = (unsigned long long)L.re[e] << 16 | (unsigned)e;
     }
     __syncwarp();
-    if (!distinct && lane == 0)
-        ks_introsort(n, L.key, [](unsigned long long x, unsigned long long y) { return (x >> 16) < (y >> 16); });
+    if (!distinct && !warp_introsort_hi48(n, L.key, tmp)) {
+        for (int t = lane; t < n; t += 32) {
+            int e = L.rorder[t];
+            L.key[t] = (unsigned long long)L.re[e] << 16 | (unsigned)e;
+        }
+        __syncwarp();
+        if (lane == 0)
+            ks_introsort(n, L.key, [](unsigned long long x, unsigned long long y) { return (x >> 16) < (y >> 16); });
+    }
     __syncwarp();
     float mlr = c.mask_level_redun;
     const unsigned long long* key = L.key;
@@ -3785,19 +4002,23 @@ __device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
     bool tie = false;
     int below = 0;  // regions ending before e
     long long maxlen = 0;
+    int pa = 0;  // regions before e in mem_ars order
     for (int t = lane; t < n; t += 32) {
         int x = L.order[t];
         tie |= L.re[x] == L.re[e] || (L.score[x] == L.score[e] && L.rb[x] == L.rb[e] && L.qb[x] == L.qb[e]);
         below += L.re[x] < L.re[e];
+        pa += rescue_ars_lt(L, x, e);
         maxlen = L.re[x] - L.rb[x] > maxlen ? L.re[x] - L.rb[x] : maxlen;
+        L.nc1[x] = 1;  // as the dedup sets n_comp (the full dedup after a tie sets it too)
     }
     if (__any_sync(0xffffffffu, tie)) return -1;
     below = __reduce_add_sync(0xffffffffu, below);
+    pa = __reduce_add_sync(0xffffffffu, pa);
+    int rem = 0, rem_b = 0, rem_a = 0;  // regions removed: all, ending before e, before e in mem_ars order
     for (int o = 16; o; o >>= 1) {
         long long v = __shfl_xor_sync(0xffffffffu, maxlen, o);
         maxlen = v > maxlen ? v : maxlen;
     }
-    for (int t = lane; t < n; t += 32) L.nc1[L.order[t]] = 1;
     L.nc1[e] = 1;
     __syncwarp();
     int ib = below;
@@ -3817,7 +4038,11 @@ __device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
                 unsigned sm = __ballot_sync(0xffffffffu, stop) & bl;
                 int end = sm ? __ffs(sm) - 1 : lim;
                 __syncwarp();
-                if (red && lane < end) L.qe[q] = L.qb[q];
+                bool gone = red && lane < end;
+                if (gone) L.qe[q] = L.qb[q];
+                int g = __popc(__ballot_sync(0xffffffffu, gone));
+                rem += g; rem_b += g;
+                rem_a += __popc(__ballot_sync(0xffffffffu, gone && rescue_ars_lt(L, q, e)));
                 __syncwarp();
                 if (sm) { e_alive = false; break; }
                 if (lim < 32) break;
@@ -3837,7 +4062,10 @@ __device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
             unsigned ke = __ballot_sync(0xffffffffu, kill_e);
             int end = ke ? __ffs(ke) - 1 : 32;
             __syncwarp();
-            if (red && !kill_e && lane < end) L.qe[p] = L.qb[p];  // p redundant with e: removed
+            bool gone = red && !kill_e && lane < end;
+            if (gone) L.qe[p] = L.qb[p];  // p redundant with e: removed
+            rem += __popc(__ballot_sync(0xffffffffu, gone));
+            rem_a += __popc(__ballot_sync(0xffffffffu, gone && rescue_ars_lt(L, p, e)));
             __syncwarp();
             if (ke) { e_alive = false; break; }
             if (lim < 32) break;
@@ -3847,18 +4075,14 @@ __device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
     }
     if (!e_alive) L.qe[e] = L.qb[e];
     __syncwarp();
-    int m = warp_compact(L.order, n, [&](unsigned short x) { return rescue_alive(L, x); });
-    warp_compact(L.rorder, n, [&](unsigned short x) { return rescue_alive(L, x); });
+    int m = n;
+    if (rem) {
+        m = warp_compact(L.order, n, [&](unsigned short x) { return rescue_alive(L, x); });
+        warp_compact(L.rorder, n, [&](unsigned short x) { return rescue_alive(L, x); });
+    }
     if (e_alive) {
-        int pa = 0, pr = 0;
-        for (int t = lane; t < m; t += 32) {
-            pa += rescue_ars_lt(L, L.order[t], e);
-            pr += L.re[L.rorder[t]] < L.re[e];
-        }
-        pa = __reduce_add_sync(0xffffffffu, pa);
-        pr = __reduce_add_sync(0xffffffffu, pr);
-        warp_insert(L.order, m, pa, (unsigned short)e);
-        warp_insert(L.rorder, m, pr, (unsigned short)e);
+        warp_insert(L.order, m, pa - rem_a, (unsigned short)e);
+        warp_insert(L.rorder, m, below - rem_b, (unsigned short)e);
         ++m;
     }
     return m;
@@ -3868,16 +4092,32 @@ __device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
 __device__ void rescue_write(RescueList& L, int n, Reg* store, Reg* scratch) {
     int lane = threadIdx.x & 31;
     const int W = sizeof(Reg) / 4;
-    for (int t = 0; t < n; ++t) {
-        int e = L.order[t];
-        if (lane < W) ((int*)(scratch + t))[lane] = ((const int*)(store + e))[lane];
+    int* si = (int*)scratch;
+    int* gi = (int*)store;
+    const int N = n * W, U = 8;
+    for (int u0 = lane; u0 < N; u0 += 32 * U) {  // all the words of all the regions, U loads in flight per lane
+        int v[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int u = u0 + 32 * j, t = u / W;
+            v[j] = u < N ? gi[L.order[t] * W + (u - t * W)] : 0;
+        }
+#pragma unroll
+        for (int j = 0; j < U; ++j)
+            if (u0 + 32 * j < N) si[u0 + 32 * j] = v[j];
     }
     __syncwarp();
     for (int t = lane; t < n; t += 32)
         if (L.nc1[L.order[t]]) scratch[t].n_comp = 1;
     __syncwarp();
-    for (int t = 0; t < n; ++t)
-        if (lane < W) ((int*)(store + t))[lane] = ((const int*)(scratch + t))[lane];
+    for (int u0 = lane; u0 < N; u0 += 32 * U) {
+        int v[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) v[j] = u0 + 32 * j < N ? si[u0 + 32 * j] : 0;
+#pragma unroll
+        for (int j = 0; j < U; ++j)
+            if (u0 + 32 * j < N) gi[u0 + 32 * j] = v[j];
+    }
     __syncwarp();
 }
 
@@ -3894,12 +4134,30 @@ __device__ int matesw_list(const PeCtx& c, const Pes* pes, const Reg& x, int i, 
                            long long* ptr, long long jend, int* err) {
     int lane = threadIdx.x & 31;
     long long l_pac = c.l_pac;
+    // the next job and its result, loaded now: they arrive during the scan below
+    long long q0 = *ptr;
+    SwJob jpre;
+    SwOut apre;
+    if (q0 < jend) { jpre = jobs[q0]; apre = res[q0]; }
     unsigned sk = 0;
-    for (int r = 0; r < 4; ++r) sk |= (pes[r].failed ? 1u : 0u) << r;
+    int lo[4], hi[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        sk |= (pes[r].failed ? 1u : 0u) << r;
+        lo[r] = pes[r].low; hi[r] = pes[r].high;
+    }
+    // mem_matesw skips the orientations with a region of the list in the insert size range
+    long long xb = x.rb, flip = (l_pac << 1) - 1;
+    int xr = xb >= l_pac;
     for (int t = lane; t < st.n; t += 32) {
-        long long dist;
-        int r = infer_dir(l_pac, x.rb, L.rb[L.order[t]], &dist);
-        if (dist >= pes[r].low && dist <= pes[r].high) sk |= 1u << r;
+        long long b2 = L.rb[L.order[t]];
+        bool same = (b2 >= l_pac) == xr;  // infer_dir
+        long long p2 = same ? b2 : flip - b2;
+        long long dist = p2 > xb ? p2 - xb : xb - p2;
+        int r = (same ? 0 : 1) ^ (p2 > xb ? 0 : 3);
+        int l = r == 0 ? lo[0] : r == 1 ? lo[1] : r == 2 ? lo[2] : lo[3];
+        int h = r == 0 ? hi[0] : r == 1 ? hi[1] : r == 2 ? hi[2] : hi[3];
+        if (dist >= l && dist <= h) sk |= 1u << r;
     }
     sk = __reduce_or_sync(0xffffffffu, sk);
     if (sk == 15) return 0;
@@ -3912,9 +4170,17 @@ __device__ int matesw_list(const PeCtx& c, const Pes* pes, const Reg& x, int i, 
         matesw_window(c, pes, x, l_ms, r, &rb, &re, &rid_keep);
         if (x.rid == rid_keep && re - rb >= c.oo.min_seed_len) {
             int key = i << 20 | j << 2 | r;
-            while (*ptr < jend && jobs[*ptr].key < key) ++*ptr;
-            if (*ptr >= jend || jobs[*ptr].key != key || jobs[*ptr].rb != rb || jobs[*ptr].re != re) return 1;
-            SwOut aln = res[*ptr];
+            long long q = *ptr;
+            SwJob jq;
+            SwOut aln;
+            for (;; ++q) {  // the job and its result loaded together
+                if (q >= jend) return 1;
+                if (q == q0) { jq = jpre; aln = apre; }
+                else { jq = jobs[q]; aln = res[q]; }
+                if (jq.key >= key) break;
+            }
+            *ptr = q;
+            if (jq.key != key || jq.rb != rb || jq.re != re) return 1;
             if (aln.score >= c.oo.min_seed_len && aln.qb >= 0) {
                 if (st.s_used >= s_room) { atomicExch(err, 3); return 0; }
                 Reg b;
@@ -3956,7 +4222,7 @@ __device__ int matesw_list(const PeCtx& c, const Pes* pes, const Reg& x, int i, 
                     for (int t = lane; t < st.n; t += 32) L.nc1[L.order[t]] = 1;
                 __syncwarp();
             } else {
-                st.n = rescue_dedup_full(c, L, st.n);
+                st.n = rescue_dedup_full(c, L, st.n, st.ties);
                 st.post = 1;
                 st.ties = rescue_end_ties(L, st.n);
             }
@@ -4001,14 +4267,17 @@ extern "C" __global__ void pe_rescue_warp(int n_list, const int* plist, int* hea
             st.n = st.s_used = n_reg[rm]; st.dirty = st.post = st.ties = 0;
             for (int t = lane; t < st.n; t += 32) { rescue_put(L, t, store[t]); L.order[t] = (unsigned short)t; }
             __syncwarp();
-            for (int k = 0; k < na && nb < c.max_matesw; ++k) {
-                if (a[k].score < a[0].score - c.pen_unpaired) continue;
-                Reg x = a[k];
-                if (matesw_list(c, pes, x, i, nb, lens[rm], L, st, room, store, jobs, res, &ptr, jend, err)) {
-                    missing = true;
-                    break;
+            int min_sc = na ? a[0].score - c.pen_unpaired : 0;
+            for (int kb = 0; kb < na && nb < c.max_matesw && !missing; kb += 32) {  // 32 scores tested at a time
+                unsigned ok = __ballot_sync(0xffffffffu, kb + lane < na && a[kb + lane].score >= min_sc);
+                for (; ok && nb < c.max_matesw; ok &= ok - 1) {
+                    Reg x = a[kb + __ffs(ok) - 1];
+                    if (matesw_list(c, pes, x, i, nb, lens[rm], L, st, room, store, jobs, res, &ptr, jend, err)) {
+                        missing = true;
+                        break;
+                    }
+                    ++nb;
                 }
-                ++nb;
             }
             if (!missing && st.dirty) {  // the list changed: write it back
                 rescue_write(L, st.n, store, scratch);

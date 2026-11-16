@@ -25,7 +25,7 @@ assert PES_DTYPE.itemsize == 32
 THREADS = 64
 # room (regions) of the mate lists of rescue in shared memory, by bucket, and the bytes per region there
 RESCUE_BUCKETS = (64, 256, 1024, 3584)
-RESCUE_BYTES = 8 * 3 + 4 * 4 + 2 * 2 + 1
+RESCUE_BYTES = 8 * 3 + 4 + 2 * 3 + 2 * 2 + 1
 FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
 PRESORT_MIN, PRESORT_MAX = 64, 8192  # lists whose mark_primary sort runs one warp per read
 PAIR_WARP_MIN = 128  # pairs with this many hits run pe_pair one warp each
@@ -166,9 +166,11 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
     if n_sw and tables is not None:
         lut, hc, shift, mx_mat = tables
         same_gap = opt.o_del + opt.e_del == opt.o_ins + opt.e_ins
-        _sw.module(_sw.nseg_for(int(batch.lengths.max())), same_gap).get_function("sw_u8_jobs")(
-            ((n_sw + 255) // 256,),
-            (256,),
+        nseg = _sw.nseg_for(int(batch.lengths.max()))
+        nt = _sw.threads_for(nseg)
+        _sw.module(nseg, same_gap).get_function("sw_u8_jobs")(
+            ((n_sw + nt - 1) // nt,),
+            (nt,),
             (
                 np.int32(n_sw), jobs, batch.codes, batch.offsets, batch.lengths, index.pac, np.int64(index.l_pac),
                 cp.asarray(lut), cp.asarray(hc), np.int32(shift), np.int32(mx_mat), np.int32(opt.a),
@@ -195,7 +197,9 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
         )  # fmt: skip
     redo = cp.zeros(n_pairs, cp.int32)
     listed = cp.flatnonzero(n_jobs).astype(cp.int32)  # pairs without SW jobs keep their regions
-    if listed.size:
+    if listed.size and max_len >= 1 << 15:  # the lists of pe_rescue_warp keep qb, qe and score in 16 bits
+        redo[listed] = 1
+    elif listed.size:
         room = cp.maximum(cap[2 * listed], cap[2 * listed + 1])
         o = cp.argsort(-room)  # the largest lists first: they take longest
         listed, room = listed[o], room[o].get()
@@ -210,7 +214,7 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
             if not part.size:
                 continue
             smem = s_cap * RESCUE_BYTES
-            per_sm = max(1, min(32, (160 << 10) // (smem + 1024)))
+            per_sm = max(1, min(32, (164 << 10) // (smem + 1024)))  # 164 KiB of shared memory per SM
             n_blocks = min(int(part.size), 108 * per_sm)
             head = cp.zeros(1, cp.int32)
             scratch = cp.empty(n_blocks * s_cap * REG_DTYPE.itemsize, cp.uint8)

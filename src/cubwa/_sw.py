@@ -258,7 +258,14 @@ def module(nseg: int, same_gap: bool = False):
     import cupy as cp
 
     extra = ("-DSAME_GAP",) if same_gap else ()
+    if nseg <= 10:  # 12 warps per SM instead of 8, for a few spills (see threads_for)
+        extra += ("-maxrregcount=168",)
     return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DNSEG={nseg}", *extra))
+
+
+def threads_for(nseg: int) -> int:
+    """Threads per block of sw_u8_jobs: jobs differ in length, and a small block waits less for its longest."""
+    return 32 if nseg <= 10 else 256
 
 
 def nseg_for(max_len: int) -> int:
