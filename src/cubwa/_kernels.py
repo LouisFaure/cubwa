@@ -1528,7 +1528,7 @@ extern "C" __global__ void reg2aln_band(int n_jobs, const Job* jobs, const unsig
     if (t >= n_jobs) return;
     const Job& j = jobs[t];
     w_final[t] = 0; z_bytes[t] = 0;
-    if (j.kind == 2) return;
+    if (j.kind == 2 || j.kind == 4) return;
     Opt o;
     load_opt(o, mat, iopt);
     int qb = j.qb, qe = j.qe, l_query = qe - qb;
@@ -1591,7 +1591,7 @@ extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsi
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_jobs) return;
     const Job& j = jobs[t];
-    if (j.kind == 2) {
+    if (j.kind == 2 || j.kind == 4) {
         a_rid[t] = -1; a_pos[t] = -1; a_rev[t] = 0; a_ncig[t] = 0; a_nm[t] = 0; a_mdlen[t] = 0;
         return;
     }
@@ -1777,18 +1777,39 @@ __device__ void put_cigar_text(Buf& b, const Alns& A, int t, const char* ops) {
 
 __device__ __forceinline__ int seq4(int c) { return c == 0 ? 1 : c == 1 ? 2 : c == 2 ? 4 : c == 3 ? 8 : 15; }
 
-// The BAM records of one read: records jobs[j0, j0 + n_rec), XA entries after them, up to j0 + n_jobs.
+__device__ long long cigar_rlen(const unsigned* cg, int n) {
+    long long l = 0;
+    for (int k = 0; k < n; ++k) {
+        int op = cg[k] & 0xf;
+        if (op == 0 || op == 2) l += cg[k] >> 4;
+    }
+    return l;
+}
+
+// The BAM records of one read: records jobs[j0, j0 + n_rec), then XA entries (kind 1) up to j0 + n_jobs.
+// tm: the mate's mate-info job for paired reads (h of mem_sam_pe), -1 for single-end reads.
 __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int n_jobs, int n_rec,
                                         const char* name, int l_name, const unsigned char* seq,
                                         const unsigned char* qual, int l_seq, const char* rg, int l_rg,
-                                        int opt_flag) {
+                                        int opt_flag, long long tm) {
     long long start = b.n;
+    bool paired = tm >= 0;
     for (int which = 0; which < n_rec; ++which) {
         long long t = j0 + which;
         const Job& jb = A.jobs[t];
         int rid = A.rid[t], is_rev = A.rev[t], n_cigar = rid >= 0 ? A.ncig[t] : 0;
         long long pos = A.pos[t];
-        int flag = jb.flag | (rid < 0 ? 0x4 : 0) | (is_rev ? 0x10 : 0);
+        int m_rid = -1, m_rev = 0, m_ncig = 0, m_alt = 0, m_mapq = 0;
+        long long m_pos = -1;
+        if (paired) {
+            m_rid = A.rid[tm]; m_rev = A.rev[tm]; m_ncig = m_rid >= 0 ? A.ncig[tm] : 0; m_pos = A.pos[tm];
+            m_alt = A.jobs[tm].is_alt; m_mapq = A.jobs[tm].mapq;
+        }
+        // mem_aln2sam: flags from the alignments, then each takes the other's position when unmapped
+        int flag = jb.flag | (paired ? 0x1 : 0) | (rid < 0 ? 0x4 : 0) | (paired && m_rid < 0 ? 0x8 : 0);
+        if (paired && rid < 0 && m_rid >= 0) { rid = m_rid; pos = m_pos; is_rev = m_rev; n_cigar = 0; }
+        if (paired && m_rid < 0 && rid >= 0) { m_rid = rid; m_pos = pos; m_rev = is_rev; m_ncig = 0; }
+        flag |= (is_rev ? 0x10 : 0) | (paired && m_rev ? 0x20 : 0);
         int flag16 = (flag & 0xffff) | (flag & 0x10000 ? 0x100 : 0);
         const unsigned* cg = A.cigars + A.cig_start[t];
         bool hard = which && !(opt_flag & MEM_F_SOFTCLIP) && !jb.is_alt;
@@ -1819,7 +1840,17 @@ __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int
         b.u16((unsigned)n_cigar);
         b.u16((unsigned)flag16);
         b.u32((unsigned)out_len);
-        b.u32((unsigned)-1); b.u32((unsigned)-1); b.u32(0);  // mate: none for single-end reads
+        if (paired && m_rid >= 0) {
+            long long tlen = 0;
+            if (rid == m_rid && m_ncig && n_cigar) {
+                long long p0 = pos + (is_rev ? cigar_rlen(cg, n_cigar) - 1 : 0);
+                long long p1 = m_pos + (m_rev ? cigar_rlen(A.cigars + A.cig_start[tm], m_ncig) - 1 : 0);
+                tlen = -(p0 - p1 + (p0 > p1 ? 1 : p0 < p1 ? -1 : 0));
+            }
+            b.u32((unsigned)m_rid); b.u32((unsigned)m_pos); b.u32((unsigned)(int)tlen);
+        } else {
+            b.u32((unsigned)-1); b.u32((unsigned)-1); b.u32(0);
+        }
         b.str(name, l_name); b.c(0);
         for (int k = 0; k < n_cigar; ++k) {
             int c = cg[k] & 0xf;
@@ -1844,6 +1875,17 @@ __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int
             b.itag('N', 'M', A.nm[t]);
             b.c('M'); b.c('D'); b.c('Z'); b.str(A.mds + A.md_start[t], A.mdlen[t]); b.c(0);
         }
+        if (paired && m_ncig) {
+            b.c('M'); b.c('C'); b.c('Z');
+            const unsigned* mc = A.cigars + A.cig_start[tm];
+            for (int k = 0; k < m_ncig; ++k) {
+                int c = mc[k] & 0xf;
+                if (!(opt_flag & MEM_F_SOFTCLIP) && !m_alt && (c == 3 || c == 4)) c = which ? 4 : 3;
+                b.dec(mc[k] >> 4); b.c("MIDSH"[c]);
+            }
+            b.c(0);
+        }
+        if (paired) b.itag('M', 'Q', m_mapq);
         if (jb.score >= 0) b.itag('A', 'S', jb.score);
         if (jb.sub >= 0) b.itag('X', 'S', jb.sub);
         if (l_rg) { b.c('R'); b.c('G'); b.c('Z'); b.str(rg, l_rg); b.c(0); }
@@ -1868,12 +1910,12 @@ __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int
         }
         int n_xa = 0;
         for (int k = n_rec; k < n_jobs; ++k)
-            if (A.jobs[j0 + k].rec == which) ++n_xa;
+            if (A.jobs[j0 + k].kind == 1 && A.jobs[j0 + k].rec == which) ++n_xa;
         if (n_xa) {
             b.c('X'); b.c('A'); b.c('Z');
             for (int k = n_rec; k < n_jobs; ++k) {
                 long long u = j0 + k;
-                if (A.jobs[u].rec != which) continue;
+                if (A.jobs[u].kind != 1 || A.jobs[u].rec != which) continue;
                 put_ctg(b, A, A.rid[u]); b.c(',');
                 b.c(A.rev[u] ? '-' : '+'); b.dec(A.pos[u] + 1); b.c(',');
                 put_cigar_text(b, A, (int)u, "MIDSHN"); b.c(',');
@@ -1890,8 +1932,10 @@ __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int
     return b.n - start;
 }
 
-// Single-end BAM records, one thread per read: sizes (out null) or bytes at out + out_off[r].
-extern "C" __global__ void bam_se(int n_reads, const long long* jstart, const int* n_jobs, const int* n_rec,
+// BAM records, one thread per read: sizes (out null) or bytes at out + out_off[r]. With paired, read r's
+// mate is read r ^ 1 and its mate-info job the last of its jobs.
+extern "C" __global__ void bam_records(int paired, int n_reads, const long long* jstart, const int* n_jobs,
+                                  const int* n_rec,
                                   const Job* jobs, const int* a_rid, const long long* a_pos, const int* a_rev,
                                   const int* a_ncig, const int* a_nm, const int* a_mdlen, const long long* cig_start,
                                   const unsigned* cigars, const long long* md_start, const char* mds,
@@ -1909,9 +1953,599 @@ extern "C" __global__ void bam_se(int n_reads, const long long* jstart, const in
     Buf b;
     b.p = out ? out + out_off[r] : 0;
     b.n = 0;
+    long long tm = paired ? jstart[r ^ 1] + n_jobs[r ^ 1] - 1 : -1;
     long long n = write_read_records(b, A, jstart[r], n_jobs[r], n_rec[r], (const char*)names + name_off[r],
-                                     name_len[r], seqs + off[r], quals + off[r], lens[r], rg, l_rg, opt_flag);
+                                     name_len[r], seqs + off[r], quals + off[r], lens[r], rg, l_rg, opt_flag, tm);
     if (!out) sizes[r] = n;
+}
+
+// ------------------------------------------------------------------ ksw_align2 (mate rescue)
+//
+// ksw_u8 and ksw_i16 of bwa are striped Smith-Waterman (Farrar) on SSE2: query position j + k * slen
+// sits in lane k of segment j. Their lazy-F loop corrects H but not E, so E, and the results, depend
+// on the striping. One warp mirrors it: lane k (k < p: 16 lanes for u8, 8 for i16) holds lane k of
+// the segments, in this warp's shared memory; the SSE shifts are shuffles, the early exit a vote.
+
+#define KSW_XBYTE 0x10000
+#define KSW_XSTOP 0x20000
+#define KSW_XSUBO 0x40000
+#define KSW_XSTART 0x80000
+#define SW_SLEN ((MAX_LEN + 7) / 8)  // segments at most (i16: 8 lanes)
+
+struct KswR { int score, te, qe, score2, te2, tb, qb; };
+
+struct SwBuf {        // this warp's buffers
+    int *H0, *H1, *E, *Hmax;  // [segment * 16 + lane], SW_SLEN segments each
+    unsigned long long* b;    // the rows above minsc (global), room for b_cap
+    int b_cap;
+};
+
+// One pass of ksw_u8 (size 1) or ksw_i16 (size 2). The query is q(k) = q[q_step * k] for k < qlen;
+// the target row i is t(i) = t[t_step * i] for i < t_rev, else t_base[i] (the start pass of ksw_align2
+// reverses only the first te + 1 bases). Returns with lane-uniform values.
+__device__ KswR ksw_sw_warp(int size, int qlen, const unsigned char* q, int q_step, int tlen, const unsigned char* t,
+                            int t_step, int t_rev, const unsigned char* t_base, const Opt& o, int xtra, SwBuf& sb) {
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    int p = size == 1 ? 16 : 8, slen = (qlen + p - 1) / p;
+    bool act = lane < p;
+    unsigned actm = (1u << p) - 1;
+    int minsc = (xtra & KSW_XSUBO) ? xtra & 0xffff : 0x10000;
+    int endsc = (xtra & KSW_XSTOP) ? xtra & 0xffff : 0x10000;
+    int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins, e_del = o.e_del, e_ins = o.e_ins;
+    // ksw_qinit: shift = 256 - min(mat) as uint8, max = max(mat)
+    int mn = 127, mx_mat = 0;
+    for (int a = 0; a < 25; ++a) { mn = o.mat[a] < mn ? o.mat[a] : mn; mx_mat = o.mat[a] > mx_mat ? o.mat[a] : mx_mat; }
+    int shift = (256 - (mn & 0xff)) & 0xff;
+    int *H0 = sb.H0, *H1 = sb.H1, *E = sb.E, *Hmax = sb.Hmax;
+    if (act)
+        for (int j = 0; j < slen; ++j) { E[j * 16 + lane] = 0; H0[j * 16 + lane] = 0; Hmax[j * 16 + lane] = 0; }
+    __syncwarp();
+    KswR r;
+    r.score = 0; r.te = r.qe = r.score2 = r.te2 = r.tb = r.qb = -1;
+    int gmax = 0, te = -1, n_b = 0;
+    for (int i = 0; i < tlen; ++i) {
+        int tb = i < t_rev ? t[t_step * i] : t_base[i];
+        const signed char* mrow = o.mat + tb * 5;
+        int h = __shfl_up_sync(FULL, H0[(slen - 1) * 16 + (lane & 15)], 1);
+        if (lane == 0) h = 0;
+        int f = 0, mx = 0;
+        for (int j = 0; j < slen; ++j) {
+            int k = j + lane * slen;
+            int sc = (act && k < qlen) ? mrow[q[q_step * k]] : 0;
+            if (size == 1) {
+                int v = h + sc + shift;
+                v = v > 255 ? 255 : v;
+                h = v - shift > 0 ? v - shift : 0;
+            } else {
+                int v = h + sc;
+                h = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+            }
+            int e = act ? E[j * 16 + lane] : 0;
+            h = h > e ? h : e;
+            h = h > f ? h : f;
+            mx = mx > h ? mx : h;
+            if (act) H1[j * 16 + lane] = h;
+            int a1 = e - e_del, a2 = h - oe_del;
+            a1 = a1 > 0 ? a1 : 0; a2 = a2 > 0 ? a2 : 0;
+            if (act) E[j * 16 + lane] = a1 > a2 ? a1 : a2;
+            a1 = f - e_ins; a2 = h - oe_ins;
+            a1 = a1 > 0 ? a1 : 0; a2 = a2 > 0 ? a2 : 0;
+            f = a1 > a2 ? a1 : a2;
+            h = act ? H0[j * 16 + lane] : 0;
+        }
+        __syncwarp();
+        for (int kk = 0; kk < 16; ++kk) {  // the lazy-F loop
+            f = __shfl_up_sync(FULL, f, 1);
+            if (lane == 0) f = 0;
+            bool done = false;
+            for (int j = 0; j < slen; ++j) {
+                int hh = act ? H1[j * 16 + lane] : 0;
+                hh = hh > f ? hh : f;
+                if (act) H1[j * 16 + lane] = hh;
+                hh = hh - oe_ins; hh = hh > 0 ? hh : 0;
+                f = f - e_ins; f = f > 0 ? f : 0;
+                if ((__ballot_sync(FULL, act && f > hh) & actm) == 0) { done = true; break; }
+            }
+            if (done) break;
+        }
+        __syncwarp();
+        int imax = __reduce_max_sync(FULL, act ? mx : 0);
+        if (imax >= minsc) {  // the b array of ksw.c
+            if (n_b == 0 || (int)(unsigned)sb.b[n_b - 1] + 1 != i) {
+                if (lane == 0 && n_b < sb.b_cap) sb.b[n_b] = (unsigned long long)imax << 32 | (unsigned)i;
+                ++n_b;
+            } else if ((int)(sb.b[n_b - 1] >> 32) < imax) {
+                if (lane == 0) sb.b[n_b - 1] = (unsigned long long)imax << 32 | (unsigned)i;
+            }
+            __syncwarp();
+        }
+        if (imax > gmax) {
+            gmax = imax; te = i;
+            if (act)
+                for (int j = 0; j < slen; ++j) Hmax[j * 16 + lane] = H1[j * 16 + lane];
+            __syncwarp();
+            if ((size == 1 && gmax + shift >= 255) || gmax >= endsc) break;
+        }
+        int* x = H1; H1 = H0; H0 = x;
+    }
+    r.score = size == 1 ? (gmax + shift < 255 ? gmax : 255) : gmax;
+    r.te = te;
+    if (size == 2 || r.score != 255) {
+        int best = -1, qe = -1, n = slen * p;
+        for (int i = 0; i < n; ++i) {  // Hmax in memory order: segment i / p, lane i % p
+            int v = Hmax[(i / p) * 16 + i % p], k = i / p + i % p * slen;
+            if (v > best) { best = v; qe = k; }
+            else if (v == best && k < qe) qe = k;
+        }
+        r.qe = qe;
+        if (n_b) {
+            if (n_b > sb.b_cap) r.score2 = -2;  // out of room: flagged by the caller
+            else {
+                int w = (r.score + mx_mat - 1) / mx_mat, low = te - w, high = te + w;
+                for (int i = 0; i < n_b; ++i) {
+                    int e = (int)(unsigned)sb.b[i];
+                    if ((e < low || e > high) && (int)(sb.b[i] >> 32) > r.score2) {
+                        r.score2 = (int)(sb.b[i] >> 32);
+                        r.te2 = e;
+                    }
+                }
+            }
+        }
+    }
+    __syncwarp();
+    return r;
+}
+
+// ksw_align2 with the flags of mem_matesw: the end, then the start from the reversed sequences
+__device__ KswR ksw_align2_warp(int qlen, const unsigned char* q, int tlen, const unsigned char* t, const Opt& o,
+                                int xtra, SwBuf& sb) {
+    int size = (xtra & KSW_XBYTE) ? 1 : 2;
+    KswR r = ksw_sw_warp(size, qlen, q, 1, tlen, t, 1, 0, t, o, xtra, sb);
+    if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) return r;
+    KswR rr = ksw_sw_warp(size, r.qe + 1, q + r.qe, -1, tlen, t + r.te, -1, r.te + 1, t, o, KSW_XSTOP | r.score, sb);
+    if (r.score == rr.score) { r.tb = r.te - rr.te; r.qb = r.qe - rr.qe; }
+    return r;
+}
+
+// Unit test of ksw_align2_warp: one warp per job, b buffers of b_cap per warp
+extern "C" __global__ void ksw_test(int n, const long long* qoff, const int* qlen, const unsigned char* qs,
+                                    const long long* toff, const int* tlen, const unsigned char* ts,
+                                    const int* xtra, const signed char* mat, const int* iopt,
+                                    unsigned long long* bbuf, int b_cap, int* out) {
+    __shared__ int sh[4 * SW_SLEN * 16 * 2];  // two warps per block
+    long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (gw >= n) return;
+    Opt o;
+    load_opt(o, mat, iopt);
+    int w = threadIdx.x >> 5;
+    SwBuf sb;
+    sb.H0 = sh + w * 4 * SW_SLEN * 16; sb.H1 = sb.H0 + SW_SLEN * 16; sb.E = sb.H1 + SW_SLEN * 16;
+    sb.Hmax = sb.E + SW_SLEN * 16; sb.b = bbuf + gw * b_cap; sb.b_cap = b_cap;
+    KswR r = ksw_align2_warp(qlen[gw], qs + qoff[gw], tlen[gw], ts + toff[gw], o, xtra[gw], sb);
+    if ((threadIdx.x & 31) == 0) {
+        int* d = out + gw * 7;
+        d[0] = r.score; d[1] = r.te; d[2] = r.qe; d[3] = r.score2; d[4] = r.te2; d[5] = r.tb; d[6] = r.qb;
+    }
+}
+
+// ------------------------------------------------------------------ paired reads (bwamem_pair.c)
+
+struct Pes { int low, high, failed; double avg, std; };  // mem_pestat_t
+
+#ifndef M_SQRT1_2
+#define M_SQRT1_2 0.70710678118654752440  /* 1/sqrt(2), as in glibc's math.h */
+#endif
+
+__device__ __forceinline__ int infer_dir(long long l_pac, long long b1, long long b2, long long* dist) {
+    int r1 = b1 >= l_pac, r2 = b2 >= l_pac;
+    long long p2 = r1 == r2 ? b2 : (l_pac << 1) - 1 - b2;
+    *dist = p2 > b1 ? p2 - b1 : b1 - p2;
+    return (r1 == r2 ? 0 : 1) ^ (p2 > b1 ? 0 : 3);
+}
+
+__device__ int cal_sub(float mask_level, int min_seed_len, int a, const Reg* r, int n) {
+    int j;
+    for (j = 1; j < n; ++j) {
+        int b_max = r[j].qb > r[0].qb ? r[j].qb : r[0].qb;
+        int e_min = r[j].qe < r[0].qe ? r[j].qe : r[0].qe;
+        if (e_min > b_max) {
+            int lj = r[j].qe - r[j].qb, l0 = r[0].qe - r[0].qb;
+            int min_l = lj < l0 ? lj : l0;
+            if ((float)(e_min - b_max) >= (float)min_l * mask_level) break;
+        }
+    }
+    return j < n ? r[j].score : min_seed_len * a;
+}
+
+// The pairs mem_pestat counts: orientation (-1: none) and distance, one thread per pair
+extern "C" __global__ void pe_candidates(int n_pairs, const long long* rstart, const int* n_reg, const Reg* regs,
+                                         long long l_pac, float mask_level, int min_seed_len, int a, int max_ins,
+                                         int* dir, long long* isize) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_pairs) return;
+    dir[p] = -1; isize[p] = 0;
+    const Reg* r0 = regs + rstart[2 * p];
+    const Reg* r1 = regs + rstart[2 * p + 1];
+    int n0 = n_reg[2 * p], n1 = n_reg[2 * p + 1];
+    if (n0 == 0 || n1 == 0) return;
+    if (cal_sub(mask_level, min_seed_len, a, r0, n0) > 0.8 * r0[0].score) return;
+    if (cal_sub(mask_level, min_seed_len, a, r1, n1) > 0.8 * r1[0].score) return;
+    if (r0[0].rid != r1[0].rid) return;
+    long long is;
+    int d = infer_dir(l_pac, r0[0].rb, r1[0].rb, &is);
+    if (is && is <= max_ins) { dir[p] = d; isize[p] = is; }
+}
+
+struct PeCtx {  // what the per-pair steps need besides the regions
+    Opt o;
+    OutOpt oo;
+    int pen_unpaired, max_matesw, max_chain_gap, flag;
+    float mask_level_redun;
+    long long l_pac;
+    const unsigned char* pac;
+    const long long *ctg_off, *ctg_len;
+    int n_ctg;
+};
+
+#define MEM_F_NOPAIRING 0x4
+#define MEM_F_NO_RESCUE 0x20
+
+// mem_matesw for one warp: SW of the mate (ms) around region a; hits go to ma (sorted by score, deduplicated)
+__device__ int matesw_warp(const PeCtx& c, const Pes* pes, const Reg& a, int l_ms, const unsigned char* ms, Reg* ma,
+                           int* ma_n, int ma_cap, unsigned char* seqbuf, unsigned char* ref, int ref_cap, SwBuf& sb,
+                           int* err) {
+    int lane = threadIdx.x & 31;
+    int rid_keep_v = -1, *rid_keep = &rid_keep_v;  // bwa's rid: kept from one orientation to the next
+    long long l_pac = c.l_pac;
+    int skip[4], n = 0;
+    for (int r = 0; r < 4; ++r) skip[r] = pes[r].failed ? 1 : 0;
+    for (int i = 0; i < *ma_n; ++i) {
+        long long dist;
+        int r = infer_dir(l_pac, a.rb, ma[i].rb, &dist);
+        if (dist >= pes[r].low && dist <= pes[r].high) skip[r] = 1;
+    }
+    if (skip[0] + skip[1] + skip[2] + skip[3] == 4) return 0;
+    for (int r = 0; r < 4; ++r) {
+        if (skip[r]) continue;
+        int is_rev = (r >> 1 != (r & 1)), is_larger = !(r >> 1);
+        const unsigned char* seq = ms;
+        if (is_rev) {
+            for (int i = lane; i < l_ms; i += 32) seqbuf[l_ms - 1 - i] = ms[i] < 4 ? 3 - ms[i] : 4;
+            __syncwarp();
+            seq = seqbuf;
+        }
+        long long rb, re;
+        if (!is_rev) {
+            rb = is_larger ? a.rb + pes[r].low : a.rb - pes[r].high;
+            re = (is_larger ? a.rb + pes[r].high : a.rb - pes[r].low) + l_ms;
+        } else {
+            rb = (is_larger ? a.rb + pes[r].low : a.rb - pes[r].high) - l_ms;
+            re = is_larger ? a.rb + pes[r].high : a.rb - pes[r].low;
+        }
+        if (rb < 0) rb = 0;
+        if (re > l_pac << 1) re = l_pac << 1;
+        if (rb < re) {  // bns_fetch_seq
+            long long mid = (rb + re) >> 1;
+            int rid = pos2rid(c.ctg_off, c.n_ctg, l_pac, depos(l_pac, mid));
+            long long far_beg = c.ctg_off[rid], far_end = far_beg + c.ctg_len[rid];
+            if (mid >= l_pac) {
+                long long t = far_beg;
+                far_beg = (l_pac << 1) - far_end;
+                far_end = (l_pac << 1) - t;
+            }
+            rb = rb > far_beg ? rb : far_beg;
+            re = re < far_end ? re : far_end;
+            *rid_keep = rid;
+        }
+        if (a.rid == *rid_keep && re - rb >= c.oo.min_seed_len) {
+            if (re - rb > ref_cap) { atomicExch(err, 2); return n; }
+            for (long long k = lane; k < re - rb; k += 32) ref[k] = (unsigned char)ref_base(c.pac, l_pac, rb + k);
+            __syncwarp();
+            int xtra = KSW_XSUBO | KSW_XSTART | (l_ms * c.o.a < 250 ? KSW_XBYTE : 0) | (c.oo.min_seed_len * c.o.a);
+            KswR aln = ksw_align2_warp(l_ms, seq, (int)(re - rb), ref, c.o, xtra, sb);
+            if (aln.score >= c.oo.min_seed_len && aln.qb >= 0) {
+                Reg b;
+                memset(&b, 0, sizeof(Reg));
+                b.rid = a.rid; b.is_alt = a.is_alt;
+                b.qb = is_rev ? l_ms - (aln.qe + 1) : aln.qb;
+                b.qe = is_rev ? l_ms - aln.qb : aln.qe + 1;
+                b.rb = is_rev ? (l_pac << 1) - (rb + aln.te + 1) : rb + aln.tb;
+                b.re = is_rev ? (l_pac << 1) - (rb + aln.tb) : rb + aln.te + 1;
+                b.score = aln.score; b.csub = aln.score2; b.secondary = -1;
+                long long rl = b.re - b.rb, ql = b.qe - b.qb;
+                b.seedcov = (int)((rl < ql ? rl : ql) >> 1);
+                if (*ma_n >= ma_cap) { atomicExch(err, 3); return n; }
+                if (lane == 0) {
+                    int i, m = *ma_n;
+                    for (i = 0; i < m; ++i)
+                        if (ma[i].score < b.score) break;
+                    for (int k = m; k > i; --k) ma[k] = ma[k - 1];
+                    ma[i] = b;
+                }
+                ++*ma_n;
+                __syncwarp();
+            }
+            ++n;
+        }
+        if (n) {
+            int m = *ma_n;
+            if (lane == 0)
+                m = sort_dedup_patch(c.o, c.max_chain_gap, c.mask_level_redun, l_pac, 0, 0, m, ma, 0, 0, 0, 0);
+            *ma_n = __shfl_sync(0xffffffffu, m, 0);
+            __syncwarp();
+        }
+    }
+    return n;
+}
+
+struct Pair64 { unsigned long long x, y; };
+
+__device__ __forceinline__ bool p64_lt(const Pair64& a, const Pair64& b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+}
+
+// mem_pair; v: room for n_pri[0] + n_pri[1]. The u list of bwa is kept as its top two and a count.
+__device__ int mem_pair_dev(const PeCtx& c, const Pes* pes, Reg* const* a, long long id, int* sub, int* n_sub, int* z,
+                            const int* n_pri, Pair64* v) {
+    long long l_pac = c.l_pac;
+    int nv = 0;
+    for (int r = 0; r < 2; ++r)
+        for (int i = 0; i < n_pri[r]; ++i) {
+            const Reg* e = &a[r][i];
+            long long x = e->rb < l_pac ? e->rb : (l_pac << 1) - 1 - e->rb;
+            v[nv].x = (unsigned long long)e->rid << 32 | (unsigned long long)(x - c.ctg_off[e->rid]);
+            unsigned low = (unsigned)i << 2 | (e->rb >= l_pac) << 1 | r;
+            v[nv].y = (unsigned long long)e->score << 32 | low;
+            ++nv;
+        }
+    ks_introsort(nv, v, p64_lt);  // keys are distinct: any sort gives bwa's order
+    int tmp = c.o.a + (-c.o.mat[1]);
+    tmp = tmp > c.o.o_del + c.o.e_del ? tmp : c.o.o_del + c.o.e_del;
+    tmp = tmp > c.o.o_ins + c.o.e_ins ? tmp : c.o.o_ins + c.o.e_ins;
+    // bwa hashes p->y ^ id << 8 with id an int: truncated, shifted as an int, then sign-extended
+    int idi = (int)id;
+    unsigned long long idsh = (unsigned long long)(long long)(int)((unsigned)idi << 8);
+    Pair64 best, second;
+    int n_u = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        int y[4] = {-1, -1, -1, -1};
+        for (int i = 0; i < nv; ++i) {
+            for (int r = 0; r < 2; ++r) {
+                int dir = r << 1 | (int)(v[i].y >> 1 & 1), which;
+                if (pes[dir].failed) continue;
+                which = r << 1 | (int)((v[i].y & 1) ^ 1);
+                if (y[which] < 0) continue;
+                for (int k = y[which]; k >= 0; --k) {
+                    if ((int)(v[k].y & 3) != which) continue;
+                    long long dist = (long long)v[i].x - (long long)v[k].x;
+                    if (dist > pes[dir].high) break;
+                    if (dist < pes[dir].low) continue;
+                    double ns = (dist - pes[dir].avg) / pes[dir].std;
+                    double pen = .721 * log(2. * erfc(fabs(ns) * M_SQRT1_2)) * c.o.a;  // .721 = 1/log(4)
+                    int q = (int)((v[i].y >> 32) + (v[k].y >> 32) + pen + .499);
+                    if (q < 0) q = 0;
+                    Pair64 u;
+                    u.y = (unsigned long long)k << 32 | (unsigned)i;
+                    u.x = (unsigned long long)q << 32 | (hash_64(u.y ^ idsh) & 0xffffffffULL);
+                    if (pass == 0) {
+                        if (n_u == 0 || p64_lt(best, u)) { second = best; best = u; }
+                        else if (n_u == 1 || p64_lt(second, u)) second = u;
+                        ++n_u;
+                    } else if (!(u.x == best.x && u.y == best.y)) {
+                        if (*sub - (int)(u.x >> 32) <= tmp) ++*n_sub;
+                    }
+                }
+            }
+            y[v[i].y & 3] = i;
+        }
+        if (pass == 0) {
+            if (n_u == 0) { *sub = 0; *n_sub = 0; return 0; }
+            *sub = n_u > 1 ? (int)(second.x >> 32) : 0;
+            *n_sub = 0;
+        }
+    }
+    int i = (int)(best.y >> 32), k = (int)(best.y << 32 >> 32);
+    z[v[i].y & 1] = (int)(v[i].y << 32 >> 34);
+    z[v[k].y & 1] = (int)(v[k].y << 32 >> 34);
+    return (int)(best.x >> 32);
+}
+
+__device__ __forceinline__ int raw_mapq(int diff, int a) { return (int)(6.02 * diff / a + .499); }
+
+// The mate-info job of read r (h of mem_sam_pe): mapped from region p, or unmapped (p null)
+__device__ void mate_job(Job& j, const Reg* p, int read, int mapq, int flag) {
+    if (p) {
+        job_from(j, *p, read, 3, 0, flag | (p->secondary >= 0 ? 0x100 : 0), mapq, p->sub > p->csub ? p->sub : p->csub);
+    } else {
+        j.rb = j.re = -1; j.qb = j.qe = 0; j.rid = -1; j.truesc = j.w = j.score = j.sub = j.alt_sc = j.is_alt = 0;
+        j.flag = flag | 0x4; j.mapq = 0; j.read = read; j.kind = 4; j.rec = 0;
+    }
+}
+
+// mem_sam_pe, one warp per pair (warps loop over pairs). Regions of read r: regs[rstart[r] + ...], with room
+// for the hits of mate rescue; jobs of read r at jroom[r]: records, XA entries, then its mate-info job.
+// pes: 4 per bwa batch; pair_batch: the bwa batch of each pair. Per warp: scratch bytes (wscratch_bytes).
+extern "C" __global__ void pe_finalize(int n_pairs, long long first_pair, const unsigned char* seqs,
+                                       const long long* off, const int* lens, const long long* rstart, int* n_reg,
+                                       const int* reg_cap, Reg* regs, const Pes* pes_all, const int* pair_batch,
+                                       const unsigned char* pac, long long l_pac, const long long* ctg_off,
+                                       const long long* ctg_len, int n_ctg, const signed char* mat, const int* iopt,
+                                       const int* ioo, const float* foo, double coef_fac, const int* ipe,
+                                       float mask_level_redun, unsigned char* wscratch, long long wscratch_bytes,
+                                       int ref_cap, const long long* jroom, Job* jobs, int* n_jobs, int* n_rec,
+                                       int* err) {
+    __shared__ int sh[4 * SW_SLEN * 16 * 2];  // two warps per block
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    long long n_warps = ((long long)gridDim.x * blockDim.x) >> 5;
+    PeCtx c;
+    load_opt(c.o, mat, iopt);
+    load_out_opt(c.oo, ioo, foo, coef_fac);
+    c.pen_unpaired = ipe[0]; c.max_matesw = ipe[1]; c.max_chain_gap = ipe[2]; c.flag = ipe[3];
+    c.mask_level_redun = mask_level_redun;
+    c.l_pac = l_pac; c.pac = pac; c.ctg_off = ctg_off; c.ctg_len = ctg_len; c.n_ctg = n_ctg;
+    SwBuf sb;
+    sb.H0 = sh + w * 4 * SW_SLEN * 16; sb.H1 = sb.H0 + SW_SLEN * 16; sb.E = sb.H1 + SW_SLEN * 16;
+    sb.Hmax = sb.E + SW_SLEN * 16;
+    unsigned char* ws = wscratch + gw * wscratch_bytes;
+    sb.b = (unsigned long long*)ws; sb.b_cap = ref_cap;
+    unsigned char* ref = ws + 8LL * ref_cap;
+    unsigned char* seqbuf = ref + ref_cap + 16;
+    Reg* bcopy = (Reg*)(seqbuf + ((MAX_LEN + 16 + 15) / 16) * 16);
+    for (long long p = gw; p < n_pairs; p += n_warps) {
+        long long rd[2] = {2 * p, 2 * p + 1};
+        Reg* a[2] = {regs + rstart[rd[0]], regs + rstart[rd[1]]};
+        int na[2] = {n_reg[rd[0]], n_reg[rd[1]]};
+        const Pes* pes = pes_all + 4 * pair_batch[p];
+        long long id = first_pair + p;
+        // per-pair scratch after the b copies: z (ints), v (Pair64), cnt (ints)
+        int nb[2] = {0, 0};
+        if (!(c.flag & MEM_F_NO_RESCUE)) {
+            Reg* bl[2] = {bcopy, bcopy + na[0]};
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < na[i]; ++j)
+                    if (a[i][j].score >= a[i][0].score - c.pen_unpaired) {
+                        if (lane == 0) bl[i][nb[i]] = a[i][j];
+                        ++nb[i];
+                    }
+            __syncwarp();
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < nb[i] && j < c.max_matesw; ++j)
+                    matesw_warp(c, pes, bl[i][j], lens[rd[!i]], seqs + off[rd[!i]], a[!i], &na[!i], reg_cap[rd[!i]],
+                                seqbuf, ref, ref_cap, sb, err);
+        }
+        __syncwarp();
+        unsigned char* tail = (unsigned char*)(bcopy + na[0] + na[1] + (nb[0] + nb[1]));
+        int* z = (int*)tail;
+        Pair64* v = (Pair64*)(z + 2 * (na[0] + na[1]) + 4);
+        int n_pri[2];
+        if (lane == 0) {
+            n_pri[0] = mark_primary_se(c.o, c.oo.mask_level, na[0], a[0], id << 1 | 0, z);
+            n_pri[1] = mark_primary_se(c.o, c.oo.mask_level, na[1], a[1], id << 1 | 1, z);
+        }
+        n_pri[0] = __shfl_sync(0xffffffffu, n_pri[0], 0);
+        n_pri[1] = __shfl_sync(0xffffffffu, n_pri[1], 0);
+        __syncwarp();
+        if (lane == 0) {
+            Job* jb[2] = {jobs + jroom[rd[0]], jobs + jroom[rd[1]]};
+            int nj[2] = {0, 0}, nr[2] = {0, 0};
+            int extra_flag = 1, zz[2], o = 0, subo = 0, n_sub = 0, paired = 0;
+            if (!(c.flag & MEM_F_NOPAIRING) && n_pri[0] && n_pri[1] &&
+                (o = mem_pair_dev(c, pes, a, id, &subo, &n_sub, zz, n_pri, v)) > 0) {
+                int is_multi[2];
+                for (int i = 0; i < 2; ++i) {
+                    int j;
+                    for (j = 1; j < n_pri[i]; ++j)
+                        if (a[i][j].secondary < 0 && a[i][j].score >= c.oo.T) break;
+                    is_multi[i] = j < n_pri[i] ? 1 : 0;
+                }
+                if (!is_multi[0] && !is_multi[1]) paired = 1;
+            }
+            if (paired) {
+                int q_se[2];
+                int score_un = a[0][0].score + a[1][0].score - c.pen_unpaired;
+                subo = subo > score_un ? subo : score_un;
+                int q_pe = raw_mapq(o - subo, c.o.a);
+                if (n_sub > 0) q_pe -= (int)(4.343 * log((double)(n_sub + 1)) + .499);
+                if (q_pe < 0) q_pe = 0;
+                if (q_pe > 60) q_pe = 60;
+                q_pe = (int)(q_pe * (1. - .5 * (a[0][0].frac_rep + a[1][0].frac_rep)) + .499);
+                if (o > score_un) {
+                    Reg* cc[2] = {&a[0][zz[0]], &a[1][zz[1]]};
+                    for (int i = 0; i < 2; ++i) {
+                        if (cc[i]->secondary >= 0) { cc[i]->sub = a[i][cc[i]->secondary].score; cc[i]->secondary = -2; }
+                        q_se[i] = approx_mapq_se(c.o, c.oo, *cc[i]);
+                    }
+                    for (int i = 0; i < 2; ++i)
+                        q_se[i] = q_se[i] > q_pe ? q_se[i] : q_pe < q_se[i] + 40 ? q_pe : q_se[i] + 40;
+                    extra_flag |= 2;
+                    for (int i = 0; i < 2; ++i) {
+                        int cap = raw_mapq(cc[i]->score - cc[i]->csub, c.o.a);
+                        q_se[i] = q_se[i] < cap ? q_se[i] : cap;
+                    }
+                } else {
+                    zz[0] = zz[1] = 0;
+                    q_se[0] = approx_mapq_se(c.o, c.oo, a[0][0]);
+                    q_se[1] = approx_mapq_se(c.o, c.oo, a[1][0]);
+                }
+                for (int i = 0; i < 2; ++i) {
+                    int k = a[i][zz[i]].secondary_all;
+                    if (k >= 0 && k < n_pri[i]) {
+                        for (int j = 0; j < na[i]; ++j)
+                            if (a[i][j].secondary_all == k || j == k) a[i][j].secondary_all = zz[i];
+                        a[i][zz[i]].secondary_all = -1;
+                    }
+                }
+                for (int i = 0; i < 2; ++i) {
+                    int* rec_of = z;
+                    int* cnt = z + na[i];
+                    // records: h[i], then g[i] (an ALT hit) when there is one
+                    const Reg* ph = &a[i][zz[i]];
+                    int fl = (0x40 << i) | extra_flag | (ph->secondary >= 0 ? 0x100 : 0);
+                    int hsub = ph->sub > ph->csub ? ph->sub : ph->csub;
+                    job_from(jb[i][nj[i]++], *ph, (int)rd[i], 0, 0, fl, q_se[i], hsub);
+                    nr[i] = 1;
+                    for (int k = 0; k < na[i]; ++k) rec_of[k] = -1;
+                    rec_of[zz[i]] = 0;
+                    if (n_pri[i] < na[i]) {
+                        const Reg* pg = &a[i][n_pri[i]];
+                        if (!(pg->score < c.oo.T || pg->secondary >= 0 || !pg->is_alt)) {
+                            int mg = pg->secondary < 0 ? approx_mapq_se(c.o, c.oo, *pg) : 0;
+                            job_from(jb[i][nj[i]++], *pg, (int)rd[i], 0, 1, 0x800 | (0x40 << i) | extra_flag, mg,
+                                     pg->sub > pg->csub ? pg->sub : pg->csub);
+                            rec_of[n_pri[i]] = 1;
+                            nr[i] = 2;
+                        }
+                    }
+                    // mem_gen_alt for the records
+                    if (!(c.oo.flag & MEM_F_ALL)) {
+                        int tot = 0;
+                        for (int k = 0; k < na[i]; ++k) cnt[k] = 0;
+                        for (int k = 0; k < na[i]; ++k) {
+                            int rr = get_pri_idx(c.oo.XA_drop_ratio, a[i], k);
+                            if (rr >= 0) { ++cnt[rr]; ++tot; if (a[i][k].is_alt) cnt[rr] |= 1 << 30; }
+                        }
+                        if (tot)
+                            for (int k = 0; k < na[i]; ++k) {
+                                int rr = get_pri_idx(c.oo.XA_drop_ratio, a[i], k);
+                                if (rr < 0 || rec_of[rr] < 0) continue;
+                                int cn = cnt[rr] & ((1 << 30) - 1), has_alt = cnt[rr] >> 30;
+                                if (cn > c.oo.max_XA_hits_alt || (!has_alt && cn > c.oo.max_XA_hits)) continue;
+                                job_from(jb[i][nj[i]++], a[i][k], (int)rd[i], 1, rec_of[rr], 0, 0,
+                                         a[i][k].sub > a[i][k].csub ? a[i][k].sub : a[i][k].csub);
+                            }
+                    }
+                    mate_job(jb[i][nj[i]++], ph, (int)rd[i], q_se[i], (0x40 << i) | extra_flag);
+                }
+            } else {  // no_pairing
+                const Reg* hp[2];
+                int hm[2];
+                for (int i = 0; i < 2; ++i) {
+                    int which = -1;
+                    if (na[i]) {
+                        if (a[i][0].score >= c.oo.T) which = 0;
+                        else if (n_pri[i] < na[i] && a[i][n_pri[i]].score >= c.oo.T) which = n_pri[i];
+                    }
+                    hp[i] = which >= 0 ? &a[i][which] : 0;
+                    hm[i] = hp[i] && hp[i]->secondary < 0 ? approx_mapq_se(c.o, c.oo, *hp[i]) : 0;
+                }
+                if (!(c.flag & MEM_F_NOPAIRING) && hp[0] && hp[1] && hp[0]->rid == hp[1]->rid) {
+                    long long dist;
+                    int d = infer_dir(l_pac, a[0][0].rb, a[1][0].rb, &dist);
+                    if (!pes[d].failed && dist >= pes[d].low && dist <= pes[d].high) extra_flag |= 2;
+                }
+                for (int i = 0; i < 2; ++i) {
+                    nj[i] = reg2sam_jobs(c.o, c.oo, a[i], na[i], (int)rd[i], (0x40 << i) | 1 | extra_flag, jb[i],
+                                         &nr[i], z, z + na[i]);
+                    mate_job(jb[i][nj[i]++], hp[i], (int)rd[i], hm[i], 0);
+                }
+            }
+            for (int i = 0; i < 2; ++i) { n_jobs[rd[i]] = nj[i]; n_rec[rd[i]] = nr[i]; }
+        }
+        if (lane == 0) { n_reg[rd[0]] = na[0]; n_reg[rd[1]] = na[1]; }
+        __syncwarp();
+    }
 }
 """
 

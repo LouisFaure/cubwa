@@ -27,3 +27,35 @@ def test_single_end_matches_bwa(tmp_path):
     assert len(got) == len(want)
     bad = [i for i, (g, w) in enumerate(zip(got, want, strict=True)) if g != w]
     assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
+
+
+def test_paired_end_matches_bwa(tmp_path):
+    bam = tmp_path / "pe.bam"
+    mem(DATA / "ref.fa", DATA / "sim_R1.fq.gz", bam, r2=DATA / "sim_R2.fq.gz")
+    got, want = records(bam), records(DATA / "bwa_pe.sam")
+    assert len(got) == len(want)
+    bad = [i for i, (g, w) in enumerate(zip(got, want, strict=True)) if g != w]
+    assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
+
+
+def test_insert_sizes_match_bwa():
+    from cubwa.fastq import read_groups
+    from cubwa.index import BwaIndex
+    from cubwa.mem import align_regions
+    from cubwa.options import MemOptions
+    from cubwa.pe import pestat
+
+    oracle = ROOT / "oracle" / "stages"
+    out = subprocess.run(
+        [str(oracle), "pestat", str(DATA / "ref.fa"), str(DATA / "sim_R1.fq.gz"), str(DATA / "sim_R2.fq.gz")],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.splitlines()
+    want = [(int(r[2]), int(r[3]), int(r[4]), float.fromhex(r[5]), float.fromhex(r[6])) for r in map(str.split, out)]
+    idx = BwaIndex.load(DATA / "ref.fa")
+    got = []
+    for b in read_groups(DATA / "sim_R1.fq.gz", DATA / "sim_R2.fq.gz", group_bases=1 << 40):
+        pes, _ = pestat(idx, align_regions(idx, b, MemOptions()), b.bwa_batches)
+        got += [(int(p["failed"]), int(p["low"]), int(p["high"]), float(p["avg"]), float(p["std"])) for p in pes]
+    assert got == want

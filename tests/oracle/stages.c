@@ -17,6 +17,8 @@
 //          sub, csub, n_comp, is_alt
 //   pri    as reg, after mem_mark_primary_se (single-end ids): then sub_n, secondary, secondary_all, and
 //          mem_approx_mapq_se
+//   pestat the insert size statistics of each batch of read pairs (mem_pestat; a second FASTQ file):
+//          batch, orientation, failed, low, high, avg, std (hex floats)
 
 #include <time.h>
 #include <zlib.h>
@@ -118,10 +120,23 @@ static void stage_aln(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, 
 	}
 }
 
+static void stage_pestat(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, int n, long long batch)
+{
+	mem_alnreg_v *regs = malloc(n * sizeof(mem_alnreg_v));
+	for (int r = 0; r < n; ++r)
+		regs[r] = mem_align1_core(opt, idx->bwt, idx->bns, idx->pac, seqs[r].l_seq, seqs[r].seq, 0);
+	mem_pestat_t pes[4];
+	mem_pestat(opt, idx->bns->l_pac, n, regs, pes);
+	for (int d = 0; d < 4; ++d)
+		printf("%lld\t%d\t%d\t%d\t%d\t%a\t%a\n", batch, d, pes[d].failed, pes[d].low, pes[d].high, pes[d].avg, pes[d].std);
+	for (int r = 0; r < n; ++r) free(regs[r].a);
+	free(regs);
+}
+
 int main(int argc, char *argv[])
 {
 	if (argc < 4) {
-		fprintf(stderr, "Usage: stages <intv|chain|flt|aln|reg|pri> <index prefix> <reads.fq[.gz]>\n");
+		fprintf(stderr, "Usage: stages <intv|chain|flt|aln|reg|pri|pestat> <index prefix> <reads.fq[.gz]> [reads2.fq[.gz]]\n");
 		return 1;
 	}
 	mem_opt_t *opt = mem_opt_init();
@@ -129,16 +144,19 @@ int main(int argc, char *argv[])
 	if (idx == 0) return 1;
 	gzFile fp = gzopen(argv[3], "r");
 	kseq_t *ks = kseq_init(fp);
-	long long offset = 0;
+	gzFile fp2 = argc > 4 ? gzopen(argv[4], "r") : 0;
+	kseq_t *ks2 = fp2 ? kseq_init(fp2) : 0;
+	long long offset = 0, batch = 0;
 	int n;
 	bseq1_t *seqs;
-	while ((seqs = bseq_read(opt->chunk_size, &n, ks, 0)) != 0) {
+	while ((seqs = bseq_read(opt->chunk_size, &n, ks, ks2)) != 0) {
 		if (strcmp(argv[1], "intv") == 0) stage_intv(opt, idx, seqs, n, offset);
 		else if (strcmp(argv[1], "chain") == 0) stage_chain(opt, idx, seqs, n, offset, 0);
 		else if (strcmp(argv[1], "flt") == 0) stage_chain(opt, idx, seqs, n, offset, 1);
 		else if (strcmp(argv[1], "aln") == 0) stage_aln(opt, idx, seqs, n, offset, 0);
 		else if (strcmp(argv[1], "reg") == 0) stage_aln(opt, idx, seqs, n, offset, 1);
 		else if (strcmp(argv[1], "pri") == 0) stage_aln(opt, idx, seqs, n, offset, 2);
+		else if (strcmp(argv[1], "pestat") == 0) { opt->flag |= MEM_F_PE; stage_pestat(opt, idx, seqs, n, batch); }
 		else {
 			fprintf(stderr, "unknown stage %s\n", argv[1]);
 			return 1;
@@ -148,6 +166,7 @@ int main(int argc, char *argv[])
 		}
 		free(seqs);
 		offset += n;
+		++batch;
 	}
 	fprintf(stderr, "stage %s: %lld reads, %.3f s on one thread\n", argv[1], offset, t_stage);
 	kseq_destroy(ks);

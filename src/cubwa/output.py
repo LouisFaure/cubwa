@@ -154,7 +154,7 @@ def reg2aln(index: BwaIndex, codes, offsets, lengths, jb: Jobs, opt: MemOptions 
         )
     if int(err[0]):
         raise RuntimeError("an alignment spans more reference than cubwa makes room for")
-    mapped = jobs["kind"] != 2
+    mapped = (jobs["kind"] != 2) & (jobs["kind"] != 4)
     span = (jobs["qe"] - jobs["qb"]).astype(cp.int64) + (jobs["re"] - jobs["rb"])
     cig_cap = cp.where(mapped, span + 3, 0)
     md_cap = cp.where(mapped, 4 * span + 16, 0)
@@ -223,8 +223,11 @@ def _rg_id(rg_line: str | None) -> bytes:
     raise ValueError("the read group line has no ID")
 
 
-def bam_records_se(index: BwaIndex, batch, jb: Jobs, al: Alignments, rg_line: str | None = None, flag: int = 0):
-    """The BAM records of single-end reads, as bytes on the GPU (cupy uint8)."""
+def bam_records(
+    index: BwaIndex, batch, jb: Jobs, al: Alignments, rg_line: str | None = None, flag: int = 0, paired: bool = False
+):
+    """The BAM records of a batch, as bytes on the GPU (cupy uint8). Paired: mates alternate, each read's
+    last job is its mate-info job."""
     import cupy as cp
 
     n_reads = len(batch)
@@ -233,11 +236,12 @@ def bam_records_se(index: BwaIndex, batch, jb: Jobs, al: Alignments, rg_line: st
     rg_gpu = cp.asarray(np.frombuffer(rg or b"\0", np.uint8))
     n_jobs = (jb.start[1:] - jb.start[:-1]).astype(cp.int32)
     sizes = cp.zeros(n_reads, cp.int64)
-    fn = _kernels.kernel("bam_se", 64)
+    fn = _kernels.kernel("bam_records", 64)
     grid = ((n_reads + THREADS - 1) // THREADS,)
 
     def args(out, out_off):
         return (
+            np.int32(paired),
             np.int32(n_reads),
             jb.start,
             n_jobs,

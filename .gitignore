@@ -8,3 +8,4 @@ dist/
 tests/data/generated/
 tests/oracle/stages
 benchmarks/work/
+tests/oracle/libksw.so
