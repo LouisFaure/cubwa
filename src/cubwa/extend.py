@@ -123,7 +123,7 @@ def extend_chains(index: BwaIndex, codes, offsets, lengths, chains: Chains, opt:
                 n_reg,
                 np.int32(ref_cap),
             ),
-            shared_mem=THREADS // 32 * (ref_cap + 8 * (max_len + 1) + max_len + 16),
+            shared_mem=THREADS // 32 * (ref_cap + 8 * (max_len + 1) + 4 * max_len + 16),
         )
     # keep the filled slots: slot k of read r, k < n_reg[r]
     start = cp.zeros(n_reads + 1, cp.int64)
