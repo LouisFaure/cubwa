@@ -28,6 +28,7 @@ RESCUE_BUCKETS = (64, 256, 1024, 3584)
 RESCUE_BYTES = 8 * 3 + 4 + 2 * 3 + 2 * 2 + 1
 FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
 PRESORT_MIN, PRESORT_MAX = 64, 8192  # lists whose mark_primary sort runs one warp per read
+PRESORT_PART = 2_000_000  # regions presorted per launch (scratch: 114 bytes each)
 PAIR_WARP_MIN = 8  # pairs with this many hits run pe_pair one warp each
 MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
 
@@ -327,19 +328,23 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     warp_pair = cp.repeat(n_pair_regs >= PAIR_WARP_MIN, 2)
     long = (rr.count >= PRESORT_MIN) | (warp_pair & (rr.count >= 2))
     long = cp.flatnonzero(long & (rr.count <= PRESORT_MAX)).astype(cp.int32)
-    if long.size:
+    if long.size:  # in parts of about PRESORT_PART regions: the scratch holds a copy of them
         tstart = cp.zeros(int(long.size) + 1, cp.int64)
         cp.cumsum(rr.count[long], out=tstart[1:])
-        total = int(tstart[-1])
-        tmp, keys, idx = cp.empty(total, dtype=REG_DTYPE), cp.empty(total, cp.uint64), cp.empty(total, cp.uint16)
-        _kernels.kernel("presort_primary", max_len)(
-            ((int(long.size) + 3) // 4,),
-            (128,),
-            (
-                np.int32(long.size), long, np.int64(batch.first_id // 2 * 2), rr.start, rr.count, rr.regs,
-                tstart, tmp, keys, idx, sorted_,
-            ),
-        )  # fmt: skip
+        cuts = cp.searchsorted(tstart, cp.arange(0, int(tstart[-1]), PRESORT_PART, dtype=cp.int64), side="right")
+        cuts = sorted({*(int(x) - 1 for x in cuts.get()), int(long.size)})
+        room = int(cp.diff(tstart[cp.asarray(cuts)]).max()) if len(cuts) > 1 else int(tstart[-1])
+        tmp, keys, idx = cp.empty(room, dtype=REG_DTYPE), cp.empty(room, cp.uint64), cp.empty(room, cp.uint16)
+        for lo, hi in zip(cuts[:-1], cuts[1:], strict=True):
+            if hi > lo:
+                _kernels.kernel("presort_primary", max_len)(
+                    ((hi - lo + 3) // 4,),
+                    (128,),
+                    (
+                        np.int32(hi - lo), long[lo:hi], np.int64(batch.first_id // 2 * 2), rr.start, rr.count,
+                        rr.regs, tstart[lo:hi] - tstart[lo], tmp, keys, idx, sorted_,
+                    ),
+                )  # fmt: skip
         del tmp, keys, idx, tstart
     if n_pairs:
         args = (

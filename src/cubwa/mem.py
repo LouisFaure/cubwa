@@ -41,7 +41,10 @@ def mem(
     level: int = 2,
 ) -> None:
     """Align reads (paired when r2 is given) and write a BAM file, with the records of bwa mem."""
+    import cupy as cp
+
     opt = opt or MemOptions()
+    pool = cp.get_default_memory_pool()
     groups = read_groups(r1, r2, chunk_size=opt.chunk_size, group_bases=group_bases)  # inflating from now on
     if not isinstance(index, BwaIndex):
         index = BwaIndex.load(index)
@@ -49,6 +52,9 @@ def mem(
         w.write(bam_header(index, sam_header(index, rg_line, pg_line)))
         for b in groups:
             rr = align_regions(index, b, opt)
+            # release the blocks the pool keeps from the stages so far (of all sizes) before pe_jobs, the peak:
+            # it then takes fresh blocks of its own sizes, and the GPU memory in use stays near its needs
+            pool.free_all_blocks()
             if r2 is None:
                 jb = se_jobs(rr, b.first_id, opt)
             else:
