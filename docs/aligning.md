@@ -45,19 +45,37 @@ each read followed by its mate with the same name.
 
 ## Reads from SRA
 
-`fasterq-dump` writes the mates of a run to two files:
+cubwa reads FASTQ from pipes, so a run can be aligned while it downloads,
+with no FASTQ on disk.
+
+[ffq](https://github.com/pachterlab/ffq) finds the FASTQ files of a run on
+ENA, which `curl` then streams:
 
 ```bash
-fasterq-dump --split-3 SRR123 -O fq/
-cubwa mem GRCh38/genome.fa fq/SRR123_1.fastq fq/SRR123_2.fastq \
-    -o SRR123.bam
+ffq --ftp ERR194147 | jq -r '.[] | select(.filetype == "fastq") | .url'
+# .../ERR194147.fastq.gz    reads without a mate, if any
+# .../ERR194147_1.fastq.gz
+# .../ERR194147_2.fastq.gz
+
+ENA=ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR194/ERR194147
+cubwa mem GRCh38/genome.fa \
+    <(curl -s $ENA/ERR194147_1.fastq.gz) \
+    <(curl -s $ENA/ERR194147_2.fastq.gz) -o ERR194147.bam
 ```
 
-or streams them interleaved, with no FASTQ on disk:
+The SRA Toolkit streams the pairs of a run interleaved, for `-p`:
 
 ```bash
 cubwa mem -p GRCh38/genome.fa \
-    <(fasterq-dump --split-spot --stdout SRR123) -o SRR123.bam
+    <(fastq-dump --split-spot --stdout ERR194147) -o ERR194147.bam
+```
+
+or writes them to two files first:
+
+```bash
+fasterq-dump --split-3 ERR194147 -O fq/
+cubwa mem GRCh38/genome.fa fq/ERR194147_1.fastq fq/ERR194147_2.fastq \
+    -o ERR194147.bam
 ```
 
 With `-p`, bwa aligns a read without a mate as single-end. cubwa does not
