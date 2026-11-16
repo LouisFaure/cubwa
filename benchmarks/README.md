@@ -44,13 +44,18 @@ at once; the bwa batches stay marked for the insert-size statistics.
 thread, parsing on the GPU). GPU memory is the peak of the CuPy pool, index
 included.
 
-| Set | Index load | FASTQ | Seeding | Chaining | Peak GPU memory |
-|---|---:|---:|---:|---:|---:|
-| `atac5M` | 5.0 s | 1.2 s | 1.6 s | 1.2 s | 15.8 GiB |
-| `wgs5M` | 5.0 s | 2.2 s | 9.5 s | 3.0 s | 15.9 GiB |
+| Set | Index load | FASTQ | Seeding | Chaining | Filtering | Peak GPU memory |
+|---|---:|---:|---:|---:|---:|---:|
+| `atac5M` | 5.0 s | 1.1 s | 1.6 s | 1.2 s | 0.42 s | 23.8 GiB |
+| `wgs5M` | 5.0 s | 2.0 s | 9.5 s | 3.0 s | 0.55 s | 15.9 GiB |
 
 Groups of 100 Mb. The index (BWT, SA, packed reference) takes 5.0 GiB of GPU
-memory. Chaining keeps scratch room for one chain per hit, most of the peak.
+memory. Chaining and filtering keep scratch room per hit and per chain, most
+of the peak: to be cut down.
+
+Filtering runs one warp per read: some reads have over 1,000 chains, and the
+pairwise overlap test of `mem_chain_flt` is quadratic in them. With one
+thread per read it took 4.4 s (ATAC) and 6.1 s (WGS).
 
 Per read, against bwa on one thread (`tests/oracle/stages`, 500k reads of
 R1; bwa's chaining is its `mem_chain` time minus seeding):

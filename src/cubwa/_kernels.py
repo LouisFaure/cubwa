@@ -507,6 +507,208 @@ extern "C" __global__ void chain_reads(int n_reads, const int* lens, const long 
     }
     n_chains[r] = nc;
 }
+
+// ------------------------------------------------------------------ chain filtering (mem_chain_flt)
+
+// ksort.h of bwa on an array of chain indices, lt(a, b) = w[a] > w[b] (KSORT_INIT(mem_flt, ...))
+__device__ __forceinline__ bool flt_lt(const int* w, int a, int b) { return w[a] > w[b]; }
+
+__device__ void flt_insertsort(int* a, int s, int t, const int* w) {
+    for (int i = s + 1; i < t; ++i)
+        for (int j = i; j > s && flt_lt(w, a[j], a[j - 1]); --j) { int x = a[j]; a[j] = a[j - 1]; a[j - 1] = x; }
+}
+
+__device__ void flt_combsort(int n, int* a, const int* w) {
+    const double shrink_factor = 1.2473309501039786540366528676643;
+    int do_swap;
+    long long gap = n;
+    do {
+        if (gap > 2) {
+            gap = (long long)(gap / shrink_factor);
+            if (gap == 9 || gap == 10) gap = 11;
+        }
+        do_swap = 0;
+        for (long long i = 0; i < n - gap; ++i) {
+            long long j = i + gap;
+            if (flt_lt(w, a[j], a[i])) { int x = a[i]; a[i] = a[j]; a[j] = x; do_swap = 1; }
+        }
+    } while (do_swap || gap > 2);
+    if (gap != 1) flt_insertsort(a, 0, n, w);
+}
+
+#define KS_STACK 128
+__device__ void flt_introsort(int n, int* a, const int* w) {
+    if (n < 1) return;
+    if (n == 2) {
+        if (flt_lt(w, a[1], a[0])) { int x = a[0]; a[0] = a[1]; a[1] = x; }
+        return;
+    }
+    int d;
+    for (d = 2; (1ul << d) < (unsigned long)n; ++d);
+    int st_l[KS_STACK], st_r[KS_STACK], st_d[KS_STACK], top = 0;
+    int s = 0, t = n - 1;
+    d <<= 1;
+    for (;;) {
+        if (s < t) {
+            if (--d == 0) {
+                flt_combsort(t - s + 1, a + s, w);
+                t = s;
+                continue;
+            }
+            int i = s, j = t, k = i + ((j - i) >> 1) + 1;
+            if (flt_lt(w, a[k], a[i])) {
+                if (flt_lt(w, a[k], a[j])) k = j;
+            } else k = flt_lt(w, a[j], a[i]) ? i : j;
+            int rp = a[k];
+            if (k != t) { int x = a[k]; a[k] = a[t]; a[t] = x; }
+            for (;;) {
+                do ++i; while (flt_lt(w, a[i], rp));
+                do --j; while (i <= j && flt_lt(w, rp, a[j]));
+                if (j <= i) break;
+                int x = a[i]; a[i] = a[j]; a[j] = x;
+            }
+            { int x = a[i]; a[i] = a[t]; a[t] = x; }
+            if (i - s > t - i) {
+                if (i - s > 16) { st_l[top] = s; st_r[top] = i - 1; st_d[top] = d; ++top; }
+                s = t - i > 16 ? i + 1 : t;
+            } else {
+                if (t - i > 16) { st_l[top] = i + 1; st_r[top] = t; st_d[top] = d; ++top; }
+                t = i - s > 16 ? i - 1 : s;
+            }
+        } else {
+            if (top == 0) {
+                flt_insertsort(a, 0, n, w);
+                return;
+            }
+            --top; s = st_l[top]; t = st_r[top]; d = st_d[top];
+        }
+    }
+}
+
+// mem_chain_weight: the bases of the read and of the reference the seeds cover, the smaller
+__device__ int chain_weight(const long long* rbeg, const int* qbeg, const int* len, long long s0, long long s1) {
+    long long end = 0;
+    int w = 0;
+    for (long long j = s0; j < s1; ++j) {
+        if (qbeg[j] >= end) w += len[j];
+        else if (qbeg[j] + len[j] > end) w += (int)(qbeg[j] + len[j] - end);
+        end = end > qbeg[j] + len[j] ? end : qbeg[j] + len[j];
+    }
+    int tmp = w;
+    w = 0;
+    end = 0;
+    for (long long j = s0; j < s1; ++j) {
+        if (rbeg[j] >= end) w += len[j];
+        else if (rbeg[j] + len[j] > end) w += (int)(rbeg[j] + len[j] - end);
+        end = end > rbeg[j] + len[j] ? end : rbeg[j] + len[j];
+    }
+    w = w < tmp ? w : tmp;
+    return w < 1 << 30 ? w : (1 << 30) - 1;
+}
+
+// mem_chain_flt, one warp per read. Chains of read r: cstart[r] : cstart[r+1], in bwa's order.
+// Scratch per chain: w, order (sorted positions), kept, first, kept list, and per sorted position the
+// begin, end, weight and ALT flag. Output: sel[cstart[r] + k], the k-th chain left (index within the
+// read), its weight and kept; n_sel[r]. The sort runs on lane 0; the lanes share the rest. In the
+// pairwise loop, bwa stops at the first kept chain that drops chain i: the lanes test 32 kept chains
+// at a time and keep the effects of those before the first such chain, as bwa's loop does.
+extern "C" __global__ void filter_chains(int n_reads, const long long* cstart, const long long* seed_start,
+                                         const long long* srbeg, const int* sqbeg, const int* slen,
+                                         const unsigned char* is_alt, int min_chain_weight, float mask_level,
+                                         float drop_ratio, int min_seed_len, int max_chain_gap,
+                                         int max_chain_extend, int* w_all, int* order_all, int* kept_all,
+                                         int* first_all, int* list_all, int* beg_all, int* end_all, int* ws_all,
+                                         unsigned char* alt_all, int* sel, int* sel_w, int* sel_kept, int* n_sel) {
+    long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (gw >= n_reads) return;  // whole warps leave together
+    int r = (int)gw;
+    long long c0 = cstart[r];
+    int n = (int)(cstart[r + 1] - c0);
+    int *w = w_all + c0, *a = order_all + c0, *kept = kept_all + c0, *first = first_all + c0, *chains = list_all + c0;
+    int *beg = beg_all + c0, *end = end_all + c0, *ws = ws_all + c0;
+    unsigned char* alt = alt_all + c0;
+    if (lane == 0) n_sel[r] = 0;
+    if (n == 0) return;
+    for (int i = lane; i < n; i += 32) w[i] = chain_weight(srbeg, sqbeg, slen, seed_start[c0 + i], seed_start[c0 + i + 1]);
+    __syncwarp();
+    if (lane == 0) {
+        int k = 0;
+        for (int i = 0; i < n; ++i)
+            if (w[i] >= min_chain_weight) a[k++] = i;
+        flt_introsort(k, a, w);
+        chains[0] = k;  // pass the count through memory
+    }
+    __syncwarp();
+    n = chains[0];
+    if (n == 0) return;
+    for (int i = lane; i < n; i += 32) {
+        int ci = a[i];
+        long long s0 = seed_start[c0 + ci], s1 = seed_start[c0 + ci + 1];
+        beg[i] = sqbeg[s0];
+        end[i] = sqbeg[s1 - 1] + slen[s1 - 1];
+        ws[i] = w[ci];
+        alt[i] = is_alt[c0 + ci];
+        kept[i] = 0;
+        first[i] = -1;
+    }
+    __syncwarp();
+    if (lane == 0) { kept[0] = 3; chains[0] = 0; }
+    __syncwarp();
+    int n_kept = 1;
+    for (int i = 1; i < n; ++i) {
+        int beg_i = beg[i], end_i = end[i], li = end_i - beg_i, wi = ws[i];
+        unsigned char alt_i = alt[i];
+        int large_ovlp = 0, dropped = 0;
+        for (int k0 = 0; k0 < n_kept && !dropped; k0 += 32) {
+            int kk = k0 + lane, j = -1;
+            bool sig = false, drop = false;
+            if (kk < n_kept) {
+                j = chains[kk];
+                int beg_j = beg[j], end_j = end[j];
+                int b_max = beg_j > beg_i ? beg_j : beg_i;
+                int e_min = end_j < end_i ? end_j : end_i;
+                if (e_min > b_max && (!alt[j] || alt_i)) {
+                    int lj = end_j - beg_j;
+                    int min_l = li < lj ? li : lj;
+                    if ((float)(e_min - b_max) >= (float)min_l * mask_level && min_l < max_chain_gap) {
+                        sig = true;
+                        drop = (float)wi < (float)ws[j] * drop_ratio && ws[j] - wi >= min_seed_len << 1;
+                    }
+                }
+            }
+            unsigned dmask = __ballot_sync(0xffffffffu, drop);
+            int stop = dmask ? __ffs(dmask) - 1 : 32;  // the lanes before the first drop, and that lane
+            bool live = sig && lane <= stop;
+            if (live && first[j] < 0) first[j] = i;  // distinct j per lane
+            if (__ballot_sync(0xffffffffu, live)) large_ovlp = 1;
+            if (dmask) dropped = 1;
+        }
+        __syncwarp();
+        if (!dropped) {
+            if (lane == 0) { chains[n_kept] = i; kept[i] = large_ovlp ? 2 : 3; }
+            ++n_kept;
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        for (int i = 0; i < n_kept; ++i)
+            if (first[chains[i]] >= 0) kept[first[chains[i]]] = 1;
+        int i, k;
+        for (i = k = 0; i < n; ++i) {
+            if (kept[i] == 0 || kept[i] == 3) continue;
+            if (++k >= max_chain_extend) break;
+        }
+        for (; i < n; ++i)
+            if (kept[i] < 3) kept[i] = 0;
+        for (i = k = 0; i < n; ++i) {
+            if (kept[i] == 0) continue;
+            sel[c0 + k] = a[i]; sel_w[c0 + k] = w[a[i]]; sel_kept[c0 + k] = kept[i];
+            ++k;
+        }
+        n_sel[r] = k;
+    }
+}
 """
 
 

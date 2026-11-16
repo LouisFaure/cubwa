@@ -13,7 +13,7 @@ import time
 
 import cupy as cp
 
-from cubwa.chain import chain_reads
+from cubwa.chain import chain_reads, filter_chains
 from cubwa.fastq import read_groups
 from cubwa.index import BwaIndex
 from cubwa.seeds import collect_intervals
@@ -39,7 +39,8 @@ def main():
 
     n_reads = n_seeds = 0
     n_chains = 0
-    t_read = t_seed = t_chain = 0.0
+    n_kept = 0
+    t_read = t_seed = t_chain = t_flt = 0.0
     peak = pool.used_bytes()
     batches = read_groups(a.r1, a.r2, chunk_size=a.K, group_bases=a.group)
     warm = True
@@ -51,7 +52,7 @@ def main():
             break
         if warm:  # compile the kernels outside the timing
             w = collect_intervals(idx, b.codes[: int(b.offsets[1])], b.offsets[:1], b.lengths[:1])
-            chain_reads(idx, w, b.lengths[:1])
+            filter_chains(chain_reads(idx, w, b.lengths[:1]), b.lengths[:1])
             warm = False
         cp.cuda.Device().synchronize()
         t = time.perf_counter()
@@ -63,10 +64,16 @@ def main():
         cp.cuda.Device().synchronize()
         t_chain += time.perf_counter() - t
         n_chains += len(ch)
+        t = time.perf_counter()
+        kept = filter_chains(ch, b.lengths)
+        cp.cuda.Device().synchronize()
+        t_flt += time.perf_counter() - t
+        n_kept += len(kept)
+        peak = max(peak, pool.used_bytes(), pool.total_bytes())
         peak = max(peak, pool.used_bytes(), pool.total_bytes())
         n_reads += len(b)
         n_seeds += len(iv)
-        del iv, ch
+        del iv, ch, kept
 
     rec = {
         "name": a.name,
@@ -81,6 +88,7 @@ def main():
                 "intervals": n_seeds,
             },
             "chaining": {"s": round(t_chain, 3), "reads_per_s": round(n_reads / t_chain), "chains": n_chains},
+            "filtering": {"s": round(t_flt, 3), "reads_per_s": round(n_reads / t_flt), "chains_left": n_kept},
         },
         "peak_gpu_pool_gib": round(peak / 2**30, 2),
     }

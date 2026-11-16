@@ -46,9 +46,40 @@ class Chains:
     seed_rbeg: object
     seed_qbeg: object
     seed_len: object
+    weight: object = None  # after filter_chains: mem_chain_weight
+    kept: object = None  # after filter_chains: 1 shadowed but kept for MAPQ, 2 overlapping, 3 alone
 
     def __len__(self) -> int:
         return int(self.read.shape[0])
+
+    def take(self, chains) -> Chains:
+        """The given chains (global indices), in that order, with their seeds."""
+        import cupy as cp
+
+        n_seeds = (self.seed_start[1:] - self.seed_start[:-1])[chains]
+        seed_start = cp.zeros(int(chains.shape[0]) + 1, cp.int64)
+        cp.cumsum(n_seeds, out=seed_start[1:])
+        total = int(seed_start[-1])
+        owner = cp.repeat(cp.arange(int(chains.shape[0]), dtype=cp.int64), n_seeds)
+        seeds = self.seed_start[chains][owner] + cp.arange(total, dtype=cp.int64) - seed_start[:-1][owner]
+        read = self.read[chains]
+        n_reads = int(self.start.shape[0]) - 1
+        start = cp.zeros(n_reads + 1, cp.int64)
+        cp.cumsum(cp.bincount(read, minlength=n_reads), out=start[1:])
+        return Chains(
+            read=read,
+            pos=self.pos[chains],
+            rid=self.rid[chains],
+            is_alt=self.is_alt[chains],
+            frac_rep=self.frac_rep[chains],
+            start=start,
+            seed_start=seed_start,
+            seed_rbeg=self.seed_rbeg[seeds],
+            seed_qbeg=self.seed_qbeg[seeds],
+            seed_len=self.seed_len[seeds],
+            weight=None if self.weight is None else self.weight[chains],
+            kept=None if self.kept is None else self.kept[chains],
+        )
 
 
 def _hits(iv: Intervals, max_occ: int):
@@ -196,3 +227,72 @@ def chain_reads(index: BwaIndex, iv: Intervals, lengths, opt: MemOptions | None 
         seed_qbeg=iv.qbeg[hiv[seeds]],
         seed_len=hlen[seeds],
     )
+
+
+def _seed_sw_skipped(lengths) -> bool:
+    """True when mem_flt_chained_seeds leaves every read alone: it runs only for reads of about 700 bp or more."""
+    import cupy as cp
+
+    # min_l = MEM_MINSC_COEF * log(l_query) > MEM_SEEDSW_COEF * l_query, with bwa's float constants
+    lq = lengths.astype(cp.float64)
+    min_l = float(np.float32(5.5)) * cp.log(lq)
+    return bool((min_l > float(np.float32(0.05)) * lq).all())
+
+
+def filter_chains(chains: Chains, lengths, opt: MemOptions | None = None) -> Chains:
+    """mem_chain_flt, then mem_flt_chained_seeds: the chains bwa extends, in its order."""
+    import cupy as cp
+
+    opt = opt or MemOptions()
+    lengths = cp.asarray(lengths, dtype=cp.int32)
+    if opt.min_chain_weight or not _seed_sw_skipped(lengths):
+        # mem_flt_chained_seeds rescores short seeds with ksw_align2 for reads of ~700 bp or more
+        raise NotImplementedError("reads of about 700 bp or more, or -W, need mem_flt_chained_seeds (ksw_align2)")
+    n_reads = int(lengths.shape[0])
+    n = len(chains)
+    max_len = _kernels.len_bucket(int(lengths.max()) if n_reads else 1)
+    w, order, kept, first, lst, beg, end, ws, sel, sel_w, sel_kept = (cp.empty(n, cp.int32) for _ in range(11))
+    alt = cp.empty(n, cp.uint8)
+    n_sel = cp.zeros(n_reads, cp.int32)
+    if n_reads:
+        _kernels.kernel("filter_chains", max_len)(
+            ((n_reads * 32 + THREADS - 1) // THREADS,),  # one warp per read
+            (THREADS,),
+            (
+                np.int32(n_reads),
+                chains.start,
+                chains.seed_start,
+                chains.seed_rbeg,
+                chains.seed_qbeg,
+                chains.seed_len,
+                chains.is_alt,
+                np.int32(opt.min_chain_weight),
+                np.float32(opt.mask_level),
+                np.float32(opt.drop_ratio),
+                np.int32(opt.min_seed_len),
+                np.int32(opt.max_chain_gap),
+                np.int32(min(opt.max_chain_extend, 2**31 - 1)),
+                w,
+                order,
+                kept,
+                first,
+                lst,
+                beg,
+                end,
+                ws,
+                alt,
+                sel,
+                sel_w,
+                sel_kept,
+                n_sel,
+            ),
+        )
+    # slot k of read r (at start[r] + k, k < n_sel[r]) names chain start[r] + sel
+    cread = chains.read
+    slot = cp.arange(n, dtype=cp.int64) - chains.start[cread]
+    used = cp.flatnonzero(slot < n_sel[cread])
+    picked = chains.start[cread[used]] + sel[used]
+    out = chains.take(picked)
+    out.weight = sel_w[used]
+    out.kept = sel_kept[used]
+    return out

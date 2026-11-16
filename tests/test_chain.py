@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from cubwa.chain import chain_reads
+from cubwa.chain import chain_reads, filter_chains
 from cubwa.fastq import read_batches
 from cubwa.index import BwaIndex
 from cubwa.seeds import collect_intervals
@@ -23,36 +23,25 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def bwa_chains(fq: Path) -> np.ndarray:
-    """read, chain, rid, pos, is_alt, frac_rep, seed, rbeg, qbeg, len (score is len)."""
-    out = subprocess.run([str(ORACLE), "chain", str(DATA / "ref.fa"), str(fq)], capture_output=True, check=True)
+def bwa_chains(fq: Path, stage: str = "chain", ref: Path | None = None) -> np.ndarray:
+    """read, chain, rid, pos, is_alt, frac_rep, seed, rbeg, qbeg, len (score is len); flt adds w, kept."""
+    ref = ref or DATA / "ref.fa"
+    out = subprocess.run([str(ORACLE), stage, str(ref), str(fq)], capture_output=True, check=True)
     rows = [ln.split("\t") for ln in out.stdout.decode().splitlines()]
     assert all(r[9] == r[10] for r in rows)
     return np.array(
-        [
-            [
-                int(r[0]),
-                int(r[1]),
-                int(r[2]),
-                int(r[3]),
-                int(r[4]),
-                float.fromhex(r[5]),
-                int(r[6]),
-                int(r[7]),
-                int(r[8]),
-                int(r[9]),
-            ]
-            for r in rows
-        ],
+        [[float.fromhex(v) if i == 5 else int(v) for i, v in enumerate(r) if i != 10] for r in rows],
         dtype=np.float64,
-    )
+    ).reshape(-1, 12 if stage == "flt" else 10)
 
 
-def cubwa_chains(index, fq: Path) -> np.ndarray:
+def cubwa_chains(index, fq: Path, flt: bool = False) -> np.ndarray:
     rows = []
     for b in read_batches(fq):
         iv = collect_intervals(index, b.codes, b.offsets, b.lengths)
         ch = chain_reads(index, iv, b.lengths)
+        if flt:
+            ch = filter_chains(ch, b.lengths)
         read, start, seed_start = ch.read.get(), ch.start.get(), ch.seed_start.get()
         n_seeds = np.diff(seed_start)
         chain_of_seed = np.repeat(np.arange(len(read)), n_seeds)
@@ -72,6 +61,7 @@ def cubwa_chains(index, fq: Path) -> np.ndarray:
                     ch.seed_qbeg.get(),
                     ch.seed_len.get(),
                 ]
+                + ([ch.weight.get()[chain_of_seed], ch.kept.get()[chain_of_seed]] if flt else [])
             ).astype(np.float64)
         )
     return np.concatenate(rows)
@@ -86,6 +76,15 @@ def index():
 def test_chains_match_bwa(index, fq):
     want = bwa_chains(DATA / fq)
     got = cubwa_chains(index, DATA / fq)
+    assert got.shape == want.shape, (got.shape, want.shape)
+    bad = np.flatnonzero((got != want).any(axis=1))
+    assert bad.size == 0, f"{bad.size} rows differ; first at {bad[0]}: got {got[bad[0]]}, bwa {want[bad[0]]}"
+
+
+@pytest.mark.parametrize("fq", ["sim_R1.fq.gz", "sim_R2.fq.gz"])
+def test_filtered_chains_match_bwa(index, fq):
+    want = bwa_chains(DATA / fq, "flt")
+    got = cubwa_chains(index, DATA / fq, flt=True)
     assert got.shape == want.shape, (got.shape, want.shape)
     bad = np.flatnonzero((got != want).any(axis=1))
     assert bad.size == 0, f"{bad.size} rows differ; first at {bad[0]}: got {got[bad[0]]}, bwa {want[bad[0]]}"
