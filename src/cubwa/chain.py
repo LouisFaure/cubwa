@@ -22,7 +22,7 @@ from .options import MemOptions
 from .seeds import Intervals
 
 THREADS = 128
-KB_NODE_BYTES = 4 * (2 + 9 + 10)  # KbNode: n, internal, 9 keys, 10 children
+KB_NODE_BYTES = 8 * 9 + 4 * (2 + 9 + 10) + 4  # KbNode: 9 key positions, n, internal, 9 keys, 10 children, pad
 
 
 @dataclass

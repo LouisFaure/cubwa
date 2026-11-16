@@ -533,40 +533,46 @@ extern "C" __global__ void merge_intv(int m, const int* rows, const Intv* out, i
 
 // ------------------------------------------------------------------ SA lookup and chaining
 
-// bwt_B0: the BWT symbol at k (k already without the sentinel)
-__device__ __forceinline__ int bwt_b0(const u32* bwt, u64 k) {
-    return (bwt[((k >> 7) << 4) + 8 + ((k & 0x7f) >> 4)] >> ((~k & 15) << 1)) & 3;
+__device__ __forceinline__ u32 uint4_at(const uint4& v, int j) {
+    return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
 }
 
-// bwt_occ: occurrences of c in bwt[0, k]
-__device__ u64 occ1(const Fm& fm, u64 seq_len, u64 k, int c) {
-    if (k == seq_len) return fm.L2[c + 1] - fm.L2[c];
-    if (k == (u64)-1) return 0;
-    k -= (k >= fm.primary);
-    Block b;
-    load_block(fm, k, b);
-    int n = 0, last = (int)((k >> 4) & 7);
-    for (int i = 0; i <= last; ++i) {
-        u32 w = word(b, i);
-        if (i == last) w &= ~((1u << ((~k & 15) << 1)) - 1);
-        n += count_base(w, c);
-    }
-    if (c == 0) n -= (int)(~k & 15);
-    return ((const u64*)&b.q[0])[c] + n;
-}
-
-// bwt_sa: the reference position of SA row k, walking to the nearest sampled row
-__device__ u64 bwt_sa(const Fm& fm, u64 seq_len, const u64* sa, u64 sa_intv, u64 k) {
-    u64 s = 0, mask = sa_intv - 1;
+// bwt_sa: the reference position of SA row k, walking to the nearest sampled row (sa_shift: log2 of the
+// interval), with the block of each step in registers: the symbol, its count before the block and its count in
+// the block all come from one load of the block
+__device__ u64 bwt_sa_reg(const u32* bwt, u64 primary, const u64* L2, u64 seq_len, const u64* sa, int sa_shift,
+                          u64 k) {
+    u64 s = 0, mask = ((u64)1 << sa_shift) - 1;
     while (k & mask) {
         ++s;
-        // bwt_invPsi
-        u64 x = k - (k > fm.primary);
-        int c = bwt_b0(fm.bwt, x);
-        u64 v = fm.L2[c] + occ1(fm, seq_len, k, c);
-        k = k == fm.primary ? 0 : v;
+        if (k == primary) {
+            k = 0;
+            continue;
+        }
+        u64 x = k - (k > primary);
+        const uint4* p = (const uint4*)(bwt + ((x >> 7) << 4));
+        uint4 q0 = __ldg(p), q1 = __ldg(p + 1), q2 = __ldg(p + 2), q3 = __ldg(p + 3);
+        int last = (int)((x >> 4) & 7), sh = (int)((~x & 15) << 1);
+        int c = (int)((uint4_at(last < 4 ? q2 : q3, last & 3) >> sh) & 3);
+        u64 occ;
+        if (k == seq_len) {
+            occ = L2[c + 1] - L2[c];
+        } else {
+            int n = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i > last) break;
+                u32 w = uint4_at(i < 4 ? q2 : q3, i & 3);
+                if (i == last) w &= ~((1u << sh) - 1);
+                n += count_base(w, c);
+            }
+            if (c == 0) n -= (int)(~x & 15);
+            const uint4& h = c < 2 ? q0 : q1;
+            occ = ((c & 1) ? ((u64)h.w << 32 | h.z) : ((u64)h.y << 32 | h.x)) + n;
+        }
+        k = L2[c] + occ;
     }
-    return s + sa[k / sa_intv];
+    return s + sa[k >> sa_shift];
 }
 
 // bns_pos2rid: the contig holding forward position pos_f
@@ -602,10 +608,7 @@ extern "C" __global__ void locate_hits(const u32* bwt, u64 primary, const u64* L
                                        const u64* sa_row, const int* len, long long n, long long* rbeg, int* rid) {
     long long h = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= n) return;
-    Fm fm;
-    fm.bwt = bwt; fm.primary = primary;
-    for (int i = 0; i < 5; ++i) fm.L2[i] = L2[i];
-    long long p = (long long)bwt_sa(fm, seq_len, sa, sa_intv, sa_row[h]);
+    long long p = (long long)bwt_sa_reg(bwt, primary, L2, seq_len, sa, __ffsll((long long)sa_intv) - 1, sa_row[h]);
     rbeg[h] = p;
     rid[h] = intv2rid(offsets, n_seqs, l_pac, p, p + len[h]);
 }
@@ -615,7 +618,8 @@ extern "C" __global__ void locate_hits(const u32* bwt, u64 primary, const u64* L
 #define KB_T 5
 #define KB_MAX (2 * KB_T - 1)
 
-struct KbNode { int n, internal; int key[KB_MAX]; int ptr[KB_MAX + 1]; };
+// kpos[i]: the position of chain key[i] (fixed once the chain is made), kept next to the key for the searches
+struct KbNode { long long kpos[KB_MAX]; int n, internal; int key[KB_MAX]; int ptr[KB_MAX + 1]; };
 
 struct Chains {     // the chains of one read
     long long* pos; int* rid; int* n;
@@ -625,25 +629,23 @@ struct Chains {     // the chains of one read
 
 __device__ __forceinline__ int kb_cmp(long long a, long long b) { return (b < a) - (a < b); }
 
-__device__ int kb_getp_aux(const KbNode* x, const long long* pos, long long k, int* r) {
-    int tr, *rr = r ? r : &tr, begin = 0, end = x->n;
-    if (x->n == 0) return -1;
-    while (begin < end) {
-        int mid = (begin + end) >> 1;
-        if (kb_cmp(pos[x->key[mid]], k) < 0) begin = mid + 1;
-        else end = mid;
-    }
-    if (begin == x->n) { *rr = 1; return x->n - 1; }
-    if ((*rr = kb_cmp(k, pos[x->key[begin]])) < 0) --begin;
+// The binary search of bwa finds the first key not below k; counting the keys below k gives the same index
+__device__ int kb_getp_aux(const KbNode* x, long long k, int* r) {
+    int tr, *rr = r ? r : &tr, n = x->n, begin = 0;
+    if (n == 0) return -1;
+#pragma unroll
+    for (int j = 0; j < KB_MAX; ++j) begin += j < n && x->kpos[j] < k;
+    if (begin == n) { *rr = 1; return n - 1; }
+    if ((*rr = kb_cmp(k, x->kpos[begin])) < 0) --begin;
     return begin;
 }
 
 // kb_intervalp: the chain at or just before position k (-1 if none)
-__device__ int kb_lower(const KbNode* nodes, int root, const long long* pos, long long k) {
+__device__ int kb_lower(const KbNode* nodes, int root, long long k) {
     int lower = -1, r = 0, x = root;
     while (x >= 0) {
         const KbNode* nd = nodes + x;
-        int i = kb_getp_aux(nd, pos, k, &r);
+        int i = kb_getp_aux(nd, k, &r);
         if (i >= 0 && r == 0) return nd->key[i];
         if (i >= 0) lower = nd->key[i];
         if (!nd->internal) return lower;
@@ -659,14 +661,15 @@ __device__ void kb_split(KbNode* nodes, int& n_nodes, int xi, int i, int yi) {
     KbNode* z = nodes + zi;
     z->internal = y->internal;
     z->n = KB_T - 1;
-    for (int j = 0; j < KB_T - 1; ++j) z->key[j] = y->key[KB_T + j];
+    for (int j = 0; j < KB_T - 1; ++j) { z->key[j] = y->key[KB_T + j]; z->kpos[j] = y->kpos[KB_T + j]; }
     if (y->internal)
         for (int j = 0; j < KB_T; ++j) z->ptr[j] = y->ptr[KB_T + j];
     y->n = KB_T - 1;
     for (int j = x->n; j >= i + 1; --j) x->ptr[j + 1] = x->ptr[j];
     x->ptr[i + 1] = zi;
-    for (int j = x->n - 1; j >= i; --j) x->key[j + 1] = x->key[j];
+    for (int j = x->n - 1; j >= i; --j) { x->key[j + 1] = x->key[j]; x->kpos[j + 1] = x->kpos[j]; }
     x->key[i] = y->key[KB_T - 1];
+    x->kpos[i] = y->kpos[KB_T - 1];
     ++x->n;
 }
 
@@ -683,16 +686,17 @@ __device__ void kb_put(KbNode* nodes, int& n_nodes, int& root, const long long* 
     for (;;) {
         KbNode* x = nodes + xi;
         if (!x->internal) {
-            int i = kb_getp_aux(x, pos, k, 0);
-            for (int j = x->n - 1; j > i; --j) x->key[j + 1] = x->key[j];
+            int i = kb_getp_aux(x, k, 0);
+            for (int j = x->n - 1; j > i; --j) { x->key[j + 1] = x->key[j]; x->kpos[j + 1] = x->kpos[j]; }
             x->key[i + 1] = c;
+            x->kpos[i + 1] = k;
             ++x->n;
             return;
         }
-        int i = kb_getp_aux(x, pos, k, 0) + 1;
+        int i = kb_getp_aux(x, k, 0) + 1;
         if (nodes[x->ptr[i]].n == KB_MAX) {
             kb_split(nodes, n_nodes, xi, i, x->ptr[i]);
-            if (kb_cmp(k, pos[x->key[i]]) > 0) ++i;
+            if (kb_cmp(k, x->kpos[i]) > 0) ++i;
         }
         xi = x->ptr[i];
     }
@@ -738,7 +742,7 @@ extern "C" __global__ void chain_reads(int n_reads, const int* lens, const long 
         int qb = qbeg[iv], sl = qend[iv] - qbeg[iv];
         int to_add = 1, joined = -1;
         if (nc > 0) {
-            int c = kb_lower(nodes, root, pos, rb);
+            int c = kb_lower(nodes, root, rb);
             if (c >= 0 && srid == rid[c]) {  // test_and_merge
                 long long rend = lr[c] + ll[c];
                 int qe = lq[c] + ll[c];
@@ -1637,9 +1641,10 @@ __device__ void load_opt(Opt& o, const signed char* mat, const int* iopt) {
 extern "C" __global__ void dedup_regions(int n_reads, const unsigned char* seqs, const long long* off,
                                          const long long* rstart, int* n_reg, Reg* regs, const unsigned char* pac,
                                          long long l_pac, const unsigned char* ctg_alt, const signed char* mat,
-                                         const int* iopt, int max_chain_gap, float mask_level_redun, int* err) {
+                                         const int* iopt, int max_chain_gap, float mask_level_redun, int* err,
+                                         const bool* skip) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= n_reads) return;
+    if (r >= n_reads || skip[r]) return;  // skipped: dedup_regions_warp
     Opt o;
     load_opt(o, mat, iopt);
     Reg* a = regs + rstart[r];
@@ -3567,6 +3572,208 @@ __device__ int rescue_dedup_full(const PeCtx& c, RescueList& L, int n) {
     int k = warp_compact(L.order, m, [&](unsigned short x) { return x == first || rescue_alive(L, x); });
     warp_compact(L.rorder, m, [&](unsigned short x) { return x == first || rescue_alive(L, x); });
     return k;
+}
+
+// mem_patch_reg up to the global alignment: whether a and b could be merged
+__device__ __forceinline__ bool patch_maybe(const Opt& o, long long l_pac, long long arb, long long are, int aqb,
+                                            int aqe, long long brb, long long bre, int bqb, int bqe) {
+    if (arb < l_pac && brb >= l_pac) return false;
+    if (aqb >= bqb || aqe >= bqe || are >= bre) return false;
+    int w = (int)((are - brb) - (aqe - bqb));
+    w = w > 0 ? w : -w;
+    double r = (double)(are - brb) / (bre - arb) - (double)(aqe - bqb) / (bqe - aqb);
+    r = r > 0. ? r : -r;
+    if (are < brb || aqe < bqb) return !(w > o.w << 1 || r >= PATCH_MAX_R_BW);
+    return !(w > o.w << 2 || r >= PATCH_MAX_R_BW * 2);
+}
+
+// The regions in the order src[0, k) (indices of a[0, n)), moved in place; a warp copies a region at a time
+// (lane l its int l). fl: n bytes of scratch.
+__device__ void warp_permute_regs(Reg* a, const unsigned short* src, int k, int n, unsigned char* fl) {
+    const int W = sizeof(Reg) / 4;
+    int lane = threadIdx.x & 31;
+    int* ai = (int*)a;
+    for (int t = lane; t < n; t += 32) fl[t] = 0;  // bit 0: content needed by a slot, bit 1: slot done
+    __syncwarp();
+    for (int t = lane; t < k; t += 32) fl[src[t]] |= 1;
+    __syncwarp();
+    // chains: from a slot whose own content nobody needs, along the slots that it empties
+    for (int d = 0; d < k; ++d) {
+        if (fl[d] & 3) continue;
+        int cur = d;
+        for (;;) {
+            int s = src[cur];
+            if (lane < W) ai[(long long)cur * W + lane] = ai[(long long)s * W + lane];
+            fl[cur] |= 2;
+            if (s >= k) break;
+            cur = s;
+        }
+        __syncwarp();
+    }
+    // cycles among the slots left
+    for (int d = 0; d < k; ++d) {
+        if (fl[d] & 2) continue;
+        int v = lane < W ? ai[(long long)d * W + lane] : 0;
+        int cur = d;
+        for (;;) {
+            int s = src[cur];
+            fl[cur] |= 2;
+            if (s == d) {
+                if (lane < W) ai[(long long)cur * W + lane] = v;
+                break;
+            }
+            if (lane < W) ai[(long long)cur * W + lane] = ai[(long long)s * W + lane];
+            cur = s;
+        }
+        __syncwarp();
+    }
+    __syncwarp();
+}
+
+// dedup_regions for the listed reads, a warp per read: the fields the dedup reads sit in shared memory (n_cap
+// regions per warp), the sorts run on keys (a rank sort when the keys are distinct, else bwa's introsort on the
+// keys, which makes the comparisons of the sort of the regions), and the regions move once, at the end.
+extern "C" __global__ void dedup_regions_warp(int n_list, const int* list, const unsigned char* seqs,
+                                              const long long* off, const long long* rstart, int* n_reg, Reg* regs,
+                                              const unsigned char* pac, long long l_pac,
+                                              const unsigned char* ctg_alt, const signed char* mat, const int* iopt,
+                                              int max_chain_gap, float mask_level_redun, int* err, int n_cap) {
+    extern __shared__ __align__(16) unsigned char dd_sm[];
+    int lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
+    long long w = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (w >= n_list) return;
+    unsigned char* sm = dd_sm + (size_t)wib * n_cap * 45;
+    long long *rb = (long long*)sm, *re = rb + n_cap;
+    unsigned long long* key = (unsigned long long*)(re + n_cap);
+    int *qb = (int*)(key + n_cap), *qe = qb + n_cap, *rid = qe + n_cap, *score = rid + n_cap;
+    unsigned short *order = (unsigned short*)(score + n_cap), *rorder = order + n_cap;
+    unsigned char* fl = (unsigned char*)(rorder + n_cap);
+    Opt o;
+    load_opt(o, mat, iopt);
+    int r = list[w];
+    Reg* a = regs + rstart[r];
+    int n = n_reg[r];
+    const unsigned char* query = seqs + off[r];
+    for (int t = lane; t < n; t += 32) {
+        Reg& x = a[t];
+        rb[t] = x.rb; re[t] = x.re; qb[t] = x.qb; qe[t] = x.qe; rid[t] = x.rid; score[t] = x.score;
+        x.n_comp = 1;
+        key[t] = (unsigned long long)x.re;
+        rorder[t] = (unsigned short)t;
+    }
+    __syncwarp();
+    // mem_ars2: by end
+    bool distinct = n <= RANK_SORT_MAX && warp_rank_sort(key, rorder, n, order);
+    for (int t = lane; t < n; t += 32) {
+        int e = distinct ? order[t] : t;
+        key[t] = (unsigned long long)re[e] << 16 | (unsigned)e;
+    }
+    __syncwarp();
+    if (!distinct && lane == 0)
+        ks_introsort(n, key, [](unsigned long long x, unsigned long long y) { return (x >> 16) < (y >> 16); });
+    __syncwarp();
+    bool fail = false;
+    for (int i = 1; i < n && !fail; ++i) {
+        int p = (int)(key[i] & 0xffff), p1 = (int)(key[i - 1] & 0xffff);
+        if (rid[p] != rid[p1] || rb[p] >= re[p1] + max_chain_gap) continue;
+        for (int jb = i - 1; jb >= 0;) {  // q from i - 1 down, 32 at a time; a patch changes p and restarts
+            int j = jb - lane, q = j >= 0 ? (int)(key[j] & 0xffff) : 0;
+            bool in = j >= 0 && rid[p] == rid[q] && rb[p] < re[q] + max_chain_gap;
+            bool alive = in && qe[q] != qb[q], red = false, pc = false;
+            if (alive) {
+                long long orr = re[q] - rb[p];
+                long long oq = qb[q] < qb[p] ? qe[q] - qb[p] : qe[p] - qb[q];
+                long long mr = re[q] - rb[q] < re[p] - rb[p] ? re[q] - rb[q] : re[p] - rb[p];
+                long long mq = qe[q] - qb[q] < qe[p] - qb[p] ? qe[q] - qb[q] : qe[p] - qb[p];
+                red = orr > mask_level_redun * mr && oq > mask_level_redun * mq;
+                pc = !red && rb[q] < rb[p] &&
+                     patch_maybe(o, l_pac, rb[q], re[q], qb[q], qe[q], rb[p], re[p], qb[p], qe[p]);
+            }
+            bool stop = red && score[p] < score[q];
+            unsigned brk = __ballot_sync(0xffffffffu, !in);
+            int lim = brk ? __ffs(brk) - 1 : 32;
+            unsigned below = lim == 32 ? 0xffffffffu : (1u << lim) - 1;
+            unsigned ev = __ballot_sync(0xffffffffu, stop || pc) & below;
+            int end = ev ? __ffs(ev) - 1 : lim;
+            __syncwarp();
+            if (red && lane < end) qe[q] = qb[q];  // q redundant: removed
+            __syncwarp();
+            if (!ev) {
+                if (lim < 32) break;
+                jb -= 32;
+                continue;
+            }
+            int qv = (int)(key[jb - end] & 0xffff);
+            if (__shfl_sync(0xffffffffu, stop, end)) {  // p redundant: removed, and its scan ends
+                if (lane == 0) qe[p] = qb[p];
+                __syncwarp();
+                break;
+            }
+            // a patch candidate: the global alignment, by lane 0
+            int sc = 0, pw = 0;
+            if (lane == 0) {
+                unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
+                int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
+                Reg aq = a[qv], bp = a[p];
+                sc = patch_reg(o, l_pac, pac, query, aq, bp, &pw, qbuf, rbuf, eh_h, eh_e);
+                if (sc > 0) {
+                    Reg& P = a[p];
+                    P.n_comp += aq.n_comp + 1;
+                    P.seedcov = P.seedcov > aq.seedcov ? P.seedcov : aq.seedcov;
+                    P.sub = P.sub > aq.sub ? P.sub : aq.sub;
+                    P.csub = P.csub > aq.csub ? P.csub : aq.csub;
+                    P.qb = aq.qb; P.rb = aq.rb;
+                    P.truesc = P.score = sc;
+                    P.w = pw;
+                    a[qv].qb = aq.qe;
+                    qb[p] = aq.qb; rb[p] = aq.rb; score[p] = sc;
+                    qb[qv] = qe[qv];
+                }
+            }
+            sc = __shfl_sync(0xffffffffu, sc, 0);
+            __syncwarp();
+            if (sc < 0) { fail = true; break; }
+            jb -= end + 1;
+        }
+    }
+    if (fail) {
+        if (lane == 0) { atomicExch(err, 1); n_reg[r] = 0; }
+        return;
+    }
+    for (int t = lane; t < n; t += 32) rorder[t] = (unsigned short)(key[t] & 0xffff);
+    __syncwarp();
+    int m = warp_compact(rorder, n, [&](unsigned short x) { return qe[x] > qb[x]; });
+    // mem_ars, packed in a key (score down, then rb, then qb)
+    bool packed = m <= RANK_SORT_MAX;
+    for (int t = lane; t < m; t += 32) {
+        int e = rorder[t];
+        packed &= score[e] >= 0 && score[e] < 0x10000 && rb[e] >= 0 && rb[e] < (1ll << 34) && qb[e] >= 0 &&
+                  qb[e] < 0x4000;
+        key[t] = (unsigned long long)(0xffff - score[e]) << 48 | (unsigned long long)rb[e] << 14 | (unsigned)qb[e];
+    }
+    packed = __all_sync(0xffffffffu, packed);
+    __syncwarp();
+    if (!packed || !warp_rank_sort(key, rorder, m, order)) {
+        for (int t = lane; t < m; t += 32) order[t] = rorder[t];
+        __syncwarp();
+        if (lane == 0)
+            ks_introsort(m, order, [&](unsigned short x, unsigned short y) {
+                return score[x] > score[y] ||
+                       (score[x] == score[y] && (rb[x] < rb[y] || (rb[x] == rb[y] && qb[x] < qb[y])));
+            });
+        __syncwarp();
+    }
+    for (int t = lane + 1; t < m; t += 32) {  // the same score, rb and qb as the one before: removed
+        int x = order[t], y = order[t - 1];
+        if (score[x] == score[y] && rb[x] == rb[y] && qb[x] == qb[y]) qe[x] = qb[x];
+    }
+    __syncwarp();
+    int first = order[0];
+    int k = m ? warp_compact(order, m, [&](unsigned short x) { return x == first || qe[x] > qb[x]; }) : 0;
+    warp_permute_regs(a, order, k, n, fl);
+    for (int t = lane; t < k; t += 32)
+        if (a[t].rid >= 0 && ctg_alt[a[t].rid]) a[t].is_alt = 1;
+    if (lane == 0) n_reg[r] = k;
 }
 
 // The dedup after hit e joins the deduplicated list order[0, n) (n >= 1), incrementally; returns the new n, or
