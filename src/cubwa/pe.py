@@ -203,27 +203,42 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
         # first pair with room <= each bucket (room decreases along the list)
         bounds = [int(np.searchsorted(-room, -x, side="left")) for x in RESCUE_BUCKETS]
         end = len(room)
+        # the buckets run side by side, each on its own stream (buffers allocated on this one first)
+        launches = []
         for s_cap, start in zip(RESCUE_BUCKETS, bounds, strict=True):
             part, end = listed[start:end], start
             if not part.size:
                 continue
             smem = s_cap * RESCUE_BYTES
-            fn.max_dynamic_shared_size_bytes = smem
             per_sm = max(1, min(32, (160 << 10) // (smem + 1024)))
             n_blocks = min(int(part.size), 108 * per_sm)
             head = cp.zeros(1, cp.int32)
-            fn(
-                (n_blocks,),
-                (32,),
-                (
-                    np.int32(part.size), part, head, rr0.start, rr0.count, rr0.regs, rr.start, rr.count, cap,
-                    rr.regs, batch.lengths, pes_gpu, pair_batch_gpu, np.int64(index.l_pac), ctg_off, ctg_len,
-                    np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
-                    np.float32(opt.mask_level_redun), jstart, jobs, res, redo, err,
-                    cp.empty(n_blocks * s_cap * REG_DTYPE.itemsize, cp.uint8), np.int32(s_cap),
-                ),
-                shared_mem=smem,
-            )  # fmt: skip
+            scratch = cp.empty(n_blocks * s_cap * REG_DTYPE.itemsize, cp.uint8)
+            launches.append((s_cap, part, n_blocks, smem, head, scratch))
+        main = cp.cuda.get_current_stream()
+        ready = main.record()
+        streams = []
+        if launches:
+            fn.max_dynamic_shared_size_bytes = max(x[3] for x in launches)
+        for s_cap, part, n_blocks, smem, head, scratch in launches:
+            st = cp.cuda.Stream(non_blocking=True)
+            st.wait_event(ready)
+            with st:
+                fn(
+                    (n_blocks,),
+                    (32,),
+                    (
+                        np.int32(part.size), part, head, rr0.start, rr0.count, rr0.regs, rr.start, rr.count, cap,
+                        rr.regs, batch.lengths, pes_gpu, pair_batch_gpu, np.int64(index.l_pac), ctg_off, ctg_len,
+                        np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
+                        np.float32(opt.mask_level_redun), jstart, jobs, res, redo, err, scratch, np.int32(s_cap),
+                    ),
+                    shared_mem=smem,
+                )  # fmt: skip
+            streams.append(st)
+        for st in streams:
+            main.wait_event(st.record())
+        del launches, streams
         if bounds[-1]:  # lists too long for shared memory
             redo[listed[: bounds[-1]]] = 1
     del jobs, res
