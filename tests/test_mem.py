@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,6 +53,22 @@ def test_paired_end_matches_bwa(tmp_path, monkeypatch, slow_rescue, parts):
     bam = tmp_path / "pe.bam"
     mem(DATA / "ref.fa", DATA / "sim_R1.fq.gz", bam, r2=DATA / "sim_R2.fq.gz")
     got, want = records(bam), records(DATA / "bwa_pe.sam")
+    assert len(got) == len(want)
+    bad = [i for i, (g, w) in enumerate(zip(got, want, strict=True)) if g != w]
+    assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
+
+
+def test_interleaved_pipe_matches_bwa(tmp_path):
+    """cubwa mem -p on <(zcat ...): a plain FASTQ pipe of interleaved pairs, as from fasterq-dump --split-spot."""
+    want_sam = DATA / "bwa_p.sam"
+    if not want_sam.exists():
+        pytest.skip("run scripts/make_test_data.sh")
+    bam = tmp_path / "p.bam"
+    cubwa = Path(sys.executable).with_name("cubwa")
+    ref, reads = shlex.quote(str(DATA / "ref.fa")), shlex.quote(str(DATA / "sim_interleaved.fq.gz"))
+    cmd = f"{shlex.quote(str(cubwa))} mem -p {ref} <(zcat {reads}) -o {shlex.quote(str(bam))}"
+    subprocess.run(["bash", "-c", cmd], check=True)
+    got, want = records(bam), records(want_sam)
     assert len(got) == len(want)
     bad = [i for i, (g, w) in enumerate(zip(got, want, strict=True)) if g != w]
     assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"

@@ -39,7 +39,7 @@ Each stage is tested against bwa itself (`tests/oracle`), and the whole
 output against `bwa mem` on test data and on GRCh38 (real 10x ATAC pairs,
 real GEX reads, simulated WGS pairs): identical. Not done yet: ALT contigs
 (`pa:f` tag), reads of ~700 bp or more, options other than the defaults
-(`-K`, `-R` aside), FASTA input.
+(`-K`, `-R` and `-p` aside), FASTA input.
 
 ## Development
 

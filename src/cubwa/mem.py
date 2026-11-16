@@ -39,8 +39,9 @@ def mem(
     pg_line: str | None = None,
     group_bases: int = 100_000_000,
     level: int = 2,
+    interleaved: bool = False,
 ) -> None:
-    """Align reads (paired when r2 is given) and write a BAM file, with the records of bwa mem.
+    """Align reads (paired when r2 is given, or interleaved) and write a BAM file, with the records of bwa mem.
 
     Parameters
     ----------
@@ -48,7 +49,8 @@ def mem(
         Prefix of an index built by ``bwa index``, or an index already loaded with
         :meth:`BwaIndex.load <cubwa.index.BwaIndex.load>`, to align several samples without loading it again.
     r1
-        FASTQ file of the reads, or of read 1 (gzipped or not).
+        FASTQ file of the reads, or of read 1 (gzipped or not). A pipe works too, and ``"-"`` reads standard
+        input.
     out
         BAM file to write. The records are those of ``bwa mem`` 0.7.19, in input order.
     r2
@@ -63,12 +65,19 @@ def mem(
         Bases aligned at once on the GPU. Smaller groups take less GPU memory; the output is the same.
     level
         Compression level of the BGZF blocks.
+    interleaved
+        ``r1`` holds pairs, mates side by side with the same name, as bwa's ``-p`` takes them. Every read must
+        have its mate: single reads among the pairs are not supported yet.
     """
     import cupy as cp
 
     opt = opt or MemOptions()
     pool = cp.get_default_memory_pool()
-    groups = read_groups(r1, r2, chunk_size=opt.chunk_size, group_bases=group_bases)  # inflating from now on
+    if interleaved and r2 is not None:
+        raise ValueError("interleaved pairs come in one file: give r2 or interleaved, not both")
+    paired = r2 is not None or interleaved
+    # inflating from now on
+    groups = read_groups(r1, r2, chunk_size=opt.chunk_size, group_bases=group_bases, interleaved=interleaved)
     if not isinstance(index, BwaIndex):
         index = BwaIndex.load(index)
     with BamWriter(out, level=level) as w:
@@ -78,14 +87,14 @@ def mem(
             # release the blocks the pool keeps from the stages so far (of all sizes) before pe_jobs, the peak:
             # it then takes fresh blocks of its own sizes, and the GPU memory in use stays near its needs
             pool.free_all_blocks()
-            if r2 is None:
+            if not paired:
                 jb = se_jobs(rr, b.first_id, opt)
             else:
                 pes, pair_batch = pestat(index, rr, b.bwa_batches, opt)
                 jb = pe_jobs(index, b, rr, pes, pair_batch, opt)
             del rr
             al = reg2aln(index, b.codes, b.offsets, b.lengths, jb, opt)
-            out = bam_records(index, b, jb, al, rg_line, paired=r2 is not None)
+            out = bam_records(index, b, jb, al, rg_line, paired=paired)
             del jb, al, b
             w.write(out)  # compressed and written while the next group is aligned
             del out

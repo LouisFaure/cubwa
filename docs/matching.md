@@ -30,5 +30,6 @@ field by field, for the runs where they differ (Parabricks, for one).
 - **Reads of about 700 bp or more.** Chain filtering is exact for reads
   under about 700 bp.
 - **Options.** Only bwa's defaults, apart from `-K` and `-R`.
-- **Input.** FASTQ with 4-line records, as Illumina software writes it; no
-  FASTA, no interleaved pairs in one file.
+- **Input.** FASTQ with 4-line records, as Illumina software and the SRA
+  Toolkit write it; no FASTA. With `-p`, every read must have its mate:
+  bwa aligns the others as single-end reads, cubwa stops on them.

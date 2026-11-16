@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import gzip
+import os
+import sys
+import threading
 from pathlib import Path
 
 import fastq_reference as ref
@@ -80,3 +83,59 @@ def test_groups_keep_bwa_batches():
     assert np.array_equal(codes, np.concatenate([w.codes for w in want]))
     offsets = np.concatenate([g.offsets.get() for g in groups[:1]])
     assert offsets[-1] + groups[0].lengths.get()[-1] == groups[0].codes.shape[0]
+
+
+def _fill(path_or_fd, data: bytes) -> threading.Thread:
+    """Write data to a pipe from a thread, as a process upstream would."""
+
+    def run():
+        with open(path_or_fd, "wb") as f:
+            f.write(data)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+@pytest.mark.parametrize("gz", [True, False], ids=["gzip", "plain"])
+def test_named_pipe(tmp_path, gz):
+    """A pipe has no name to tell gzip by, and cannot be opened twice: as <(fasterq-dump ...) gives."""
+    fifo = tmp_path / "reads"
+    os.mkfifo(fifo)
+    _fill(fifo, R1.read_bytes() if gz else gzip.decompress(R1.read_bytes()))
+    same_batches(read_batches(fifo, chunk_size=100_000, chunk_bytes=777_777), ref.read_batches(R1, chunk_size=100_000))
+
+
+def test_stdin(monkeypatch):
+    r, w = os.pipe()
+    with os.fdopen(r, "rb") as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        _fill(w, R1.read_bytes())
+        same_batches(read_batches("-", chunk_size=100_000), ref.read_batches(R1, chunk_size=100_000))
+
+
+@pytest.mark.parametrize("chunk_size", [10_000_000, 12_345])
+def test_interleaved_as_two_files(chunk_size):
+    """bwa -p cuts the batches of one file, at an even read count: the pairs of R1 and R2, in the same batches."""
+    interleaved = DATA / "sim_interleaved.fq.gz"
+    if not interleaved.exists():
+        pytest.skip("run scripts/make_test_data.sh")
+    same_batches(
+        read_batches(interleaved, chunk_size=chunk_size, chunk_bytes=1 << 20, interleaved=True),
+        ref.read_batches(R1, R2, chunk_size=chunk_size),
+    )
+
+
+@pytest.mark.parametrize(
+    "recs, match",
+    [
+        (b"@a/1\nAC\n+\nII\n@a/2\nAC\n+\nII\n@b\nAC\n+\nII\n@bb\nAC\n+\nII\n", "different names"),
+        (b"@a/1\nAC\n+\nII\n@a/2\nAC\n+\nII\n@b\nAC\n+\nII\n", "without its mate"),
+    ],
+    ids=["names", "odd"],
+)
+def test_interleaved_rejects_single_reads(tmp_path, recs, match):
+    fq = tmp_path / "i.fq"
+    fq.write_bytes(recs)
+    with pytest.raises(ValueError, match=match):
+        list(read_batches(fq, interleaved=True))

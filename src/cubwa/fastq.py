@@ -7,7 +7,9 @@ bytes as 4, '-' as 5). Batches are cut where ``bseq_read`` (bwa.c) cuts them:
 once a batch holds at least ``chunk_size`` bases and an even number of reads.
 With two files, mates alternate in the batch (read 1, read 2, ...).
 
-Only 4-line FASTQ records are read, as written by Illumina software.
+Only 4-line FASTQ records are read, as written by Illumina software and the
+SRA Toolkit. The input may be a pipe or standard input ("-"); gzip is told
+from its first bytes, not from the file name.
 """
 
 from __future__ import annotations
@@ -181,14 +183,18 @@ class _Inflater:
     def start(self) -> _Inflater:
         import mmap
         import os
+        import stat
         import subprocess
         import sys
         import tempfile
 
         if self.proc is not None:
             return self
-        if not Path(self.path).is_file():
-            raise FileNotFoundError(self.path)
+        # Opened here and handed to the process: a pipe such as <(fasterq-dump ...) is a descriptor of this one
+        fd_in = os.dup(sys.stdin.fileno()) if self.path == "-" else os.open(self.path, os.O_RDONLY)
+        if stat.S_ISDIR(os.fstat(fd_in).st_mode):
+            os.close(fd_in)
+            raise IsADirectoryError(self.path)
         size = self.n_slots * self.chunk_bytes
         shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
         with tempfile.TemporaryFile(dir=shm) as f:  # unlinked: gone once both processes close it
@@ -196,10 +202,18 @@ class _Inflater:
             os.ftruncate(fd, size)
             self.mm = mmap.mmap(fd, size)
             script = str(Path(__file__).with_name("_inflate.py"))
-            args = [sys.executable, script, self.path, str(fd), str(self.n_slots), str(self.chunk_bytes)]
-            self.proc = subprocess.Popen(
-                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(fd,), text=True
-            )
+            args = [sys.executable, script, str(fd_in), str(fd), str(self.n_slots), str(self.chunk_bytes)]
+            try:
+                self.proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    pass_fds=(fd, fd_in),
+                    text=True,
+                )
+            finally:
+                os.close(fd_in)
         self.host = np.frombuffer(self.mm, np.uint8)
         self.pinned = False
         return self
@@ -338,16 +352,47 @@ def _cut(sizes, chunk_size: int, pairs: bool, final: bool) -> int | None:
     return int(sizes.size) if final else None
 
 
+def _check_mates(b: ReadBatch, path) -> None:
+    """Interleaved pairs: reads 2k and 2k + 1 have the same name, as bwa -p pairs them (bseq_classify)."""
+    import cupy as cp
+
+    n = len(b)
+    if n % 2:
+        raise ValueError(f"{path} ends in a read without its mate: interleaved files must hold pairs only")
+    l1, l2 = b.name_lengths[0::2], b.name_lengths[1::2]
+    same = l1 == l2
+    ln = cp.where(same, l1, 0).astype(cp.int64)
+    ends = cp.cumsum(ln)
+    total = int(ends[-1]) if n else 0
+    if total:
+        idx = cp.arange(total, dtype=cp.int64)
+        pair = cp.searchsorted(ends, idx, side="right")
+        j = idx - (ends - ln)[pair]
+        diff = b.names[b.name_offsets[0::2][pair] + j] != b.names[b.name_offsets[1::2][pair] + j]
+        same[pair[diff]] = False
+    bad = cp.flatnonzero(~same)
+    if bad.size:
+        k = 2 * int(bad[0])
+        raise ValueError(
+            f"{path}: reads {b.first_id + k + 1} and {b.first_id + k + 2} have different names "
+            f"({b.name(k).decode()!r}, {b.name(k + 1).decode()!r}). Interleaved files must hold pairs only, "
+            "mates side by side: single reads among them are not supported yet."
+        )
+
+
 def read_batches(
     path: str | Path,
     path2: str | Path | None = None,
     chunk_size: int = 10_000_000,
     chunk_bytes: int = CHUNK_BYTES,
     sources: list[_Inflater] | None = None,
+    interleaved: bool = False,
 ) -> Iterator[ReadBatch]:
     """Yield the batches of bwa mem from one FASTQ file, or two for pairs.
 
     ``sources``: the readers of the files, already started (see :func:`read_groups`).
+    ``interleaved``: the one file holds pairs, mates side by side with the same name (bwa -p). The batches are
+    those of a single file, and their reads alternate as they do with two files.
     """
     import cupy as cp
 
@@ -392,7 +437,10 @@ def read_batches(
         codes, offsets = _gather([(h.data, h.seq_off, sel) for h, sel in zip(heads, sels, strict=True)], lens, table)
         quals, _ = _gather([(h.data, h.qual_off, sel) for h, sel in zip(heads, sels, strict=True)], lens)
         names, name_offsets = _gather([(h.data, h.name_off, sel) for h, sel in zip(heads, sels, strict=True)], nlens)
-        yield ReadBatch(codes, quals, offsets, lens, names, name_offsets, nlens, first_id)
+        batch = ReadBatch(codes, quals, offsets, lens, names, name_offsets, nlens, first_id)
+        if interleaved:
+            _check_mates(batch, path)
+        yield batch
         first_id += n * k
 
 
@@ -425,6 +473,7 @@ def read_groups(
     chunk_size: int = 10_000_000,
     group_bases: int = 100_000_000,
     chunk_bytes: int = CHUNK_BYTES,
+    interleaved: bool = False,
 ) -> Iterator[ReadBatch]:
     """Yield bwa batches grouped to about ``group_bases`` bases, to fill the GPU.
 
@@ -434,7 +483,7 @@ def read_groups(
     asked for.
     """
     sources = [_Inflater(p, chunk_bytes).start() for p in ([path, path2] if path2 else [path])]
-    return _groups(read_batches(path, path2, chunk_size, chunk_bytes, sources), group_bases)
+    return _groups(read_batches(path, path2, chunk_size, chunk_bytes, sources, interleaved), group_bases)
 
 
 def _groups(batches: Iterator[ReadBatch], group_bases: int) -> Iterator[ReadBatch]:

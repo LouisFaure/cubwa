@@ -38,8 +38,30 @@ See {doc}`api` for the parameters.
 ::::
 
 The first argument is the prefix of a bwa index (see {doc}`install`). The
-reads are FASTQ files, gzipped or not. With two files, the reads of the
-second are the mates of those of the first, in the same order.
+reads are FASTQ, gzipped or not: files, pipes, or standard input (`-`).
+With two files, the reads of the second are the mates of those of the
+first, in the same order. With `-p`, as with bwa, one file holds the pairs,
+each read followed by its mate with the same name.
+
+## Reads from SRA
+
+`fasterq-dump` writes the mates of a run to two files:
+
+```bash
+fasterq-dump --split-3 SRR123 -O fq/
+cubwa mem GRCh38/genome.fa fq/SRR123_1.fastq fq/SRR123_2.fastq \
+    -o SRR123.bam
+```
+
+or streams them interleaved, with no FASTQ on disk:
+
+```bash
+cubwa mem -p GRCh38/genome.fa \
+    <(fasterq-dump --split-spot --stdout SRR123) -o SRR123.bam
+```
+
+With `-p`, bwa aligns a read without a mate as single-end. cubwa does not
+yet, and stops at the first such read: every read must have its mate.
 
 ## Output
 

@@ -19,4 +19,8 @@ uv run --project "$ROOT" python "$ROOT/tests/simulate.py" ref.fa sim -n 20000 -s
 # Fixed -K: bwa estimates insert sizes per batch, so batches must not depend on threads
 "$BWA" mem -K 10000000 -t 6 ref.fa sim_R1.fq.gz sim_R2.fq.gz > bwa_pe.sam 2> bwa_pe.log
 "$BWA" mem -K 10000000 -t 6 ref.fa sim_R1.fq.gz > bwa_se.sam 2> bwa_se.log
+
+# Interleaved pairs, as fasterq-dump --split-spot writes them, for -p (bwa's smart pairing)
+paste <(zcat sim_R1.fq.gz | paste - - - -) <(zcat sim_R2.fq.gz | paste - - - -) | tr '\t' '\n' | gzip > sim_interleaved.fq.gz
+"$BWA" mem -K 10000000 -t 6 -p ref.fa sim_interleaved.fq.gz > bwa_p.sam 2> bwa_p.log
 ls -la "$OUT"

@@ -2,37 +2,64 @@
 
 Run as a script by :mod:`cubwa.fastq` (not imported): the parent's main thread
 keeps the GIL busy launching kernels, and a host thread there would inflate at a
-fraction of its speed. Arguments: the file, the descriptor of a shared file that
+fraction of its speed. Arguments: the descriptor of the input, opened by the
+parent (a file, a pipe or standard input), the descriptor of a shared file that
 holds ``n_slots`` slots of ``slot_bytes``, ``n_slots`` and ``slot_bytes``. The process fills free slots in
 file order and writes ``"slot nbytes"`` lines to stdout (``"-1 0"`` at the end of
 the file); the parent writes the number of a slot back on stdin once it has
 used it.
 """
 
+import io
 import mmap
+import os
 import sys
 
+GZIP_MAGIC = b"\x1f\x8b"
 
-def _open(path: str):
-    if path.endswith(".gz"):
-        try:
-            from isal import igzip
 
-            return igzip.open(path, "rb")
-        except ImportError:
-            import gzip
+class _Prefixed(io.RawIOBase):
+    """The bytes already read from a stream, then the rest of it: pipes cannot seek back."""
 
-            return gzip.open(path, "rb")
-    return open(path, "rb")  # noqa: SIM115
+    def __init__(self, head: bytes, f):
+        self.head, self.f = head, f
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        if self.head:
+            n = min(len(b), len(self.head))
+            b[:n] = self.head[:n]
+            self.head = self.head[n:]
+            return n
+        return self.f.readinto(b)
+
+
+def _open(fd: int):
+    """The input, inflated when it starts as gzip does (whatever its name)."""
+    f = os.fdopen(fd, "rb", buffering=1 << 20)
+    head = f.read(2)
+    if head != GZIP_MAGIC:
+        return io.BufferedReader(_Prefixed(head, f), 1 << 20)
+    raw = io.BufferedReader(_Prefixed(head, f), 1 << 20)
+    try:
+        from isal import igzip
+
+        return igzip.IGzipFile(fileobj=raw, mode="rb")
+    except ImportError:
+        import gzip
+
+        return gzip.GzipFile(fileobj=raw, mode="rb")
 
 
 def main() -> None:
-    path, fd, n_slots, slot_bytes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+    fd_in, fd, n_slots, slot_bytes = (int(x) for x in sys.argv[1:5])
     mm = mmap.mmap(fd, n_slots * slot_bytes)
     mv = memoryview(mm)
     free = list(range(n_slots))
     out = sys.stdout
-    with _open(path) as f:
+    with _open(fd_in) as f:
         while True:
             slot = free.pop(0) if free else int(sys.stdin.readline())
             base = slot * slot_bytes
