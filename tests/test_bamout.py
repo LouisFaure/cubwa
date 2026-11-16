@@ -25,3 +25,22 @@ def test_writer_round_trip(tmp_path, monkeypatch):
         for p in parts:
             w.write(cp.asarray(p))
     assert gzip.decompress((tmp_path / "x.gz").read_bytes()) == b"head" + b"".join(p.tobytes() for p in parts)
+
+
+def test_writer_leaves_out_eof_on_error(tmp_path):
+    """A run that fails leaves a file that reads as truncated, not a whole BAM file with fewer records."""
+    from cubam.bgzf import EOF_BLOCK
+
+    whole, cut = tmp_path / "whole.bgzf", tmp_path / "cut.bgzf"
+    data = np.random.default_rng(0).integers(0, 4, 100_000, dtype=np.uint8)
+    with BamWriter(whole) as w:
+        w.write(cp.asarray(data))
+    try:
+        with BamWriter(cut) as w:
+            w.write(cp.asarray(data))
+            raise RuntimeError("the reads ended early")
+    except RuntimeError:
+        pass
+    assert whole.read_bytes().endswith(EOF_BLOCK)
+    assert not cut.read_bytes().endswith(EOF_BLOCK)
+    assert gzip.decompress(cut.read_bytes()) == data.tobytes()

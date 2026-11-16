@@ -74,6 +74,18 @@ def test_interleaved_pipe_matches_bwa(tmp_path):
     assert not bad, f"{len(bad)} records differ; first:\n{got[bad[0]]}\n{want[bad[0]]}"
 
 
+def test_cut_stream_fails(tmp_path):
+    """A download cut short (a gzip stream without its end) stops cubwa, and its BAM fails samtools quickcheck."""
+    bam = tmp_path / "cut.bam"
+    cubwa = Path(sys.executable).with_name("cubwa")
+    ref, reads = shlex.quote(str(DATA / "ref.fa")), shlex.quote(str(DATA / "sim_R1.fq.gz"))
+    cmd = f"{shlex.quote(str(cubwa))} mem {ref} <(head -c 300000 {reads}) -o {shlex.quote(str(bam))}"
+    run = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "EOFError" in run.stderr
+    assert subprocess.run(["samtools", "quickcheck", str(bam)]).returncode != 0
+
+
 def test_insert_sizes_match_bwa():
     from cubwa.fastq import read_groups
     from cubwa.index import BwaIndex

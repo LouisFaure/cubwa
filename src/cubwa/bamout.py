@@ -124,7 +124,9 @@ class BamWriter:
     :meth:`write` queues bytes (cupy uint8, or bytes) and returns; the thread
     waits for the work that made them on the caller's stream, then compresses
     and writes them in order. :meth:`close` writes the rest and the EOF block,
-    and raises what failed in the thread.
+    and raises what failed in the thread. When an error leaves the ``with``
+    block, the EOF block is left out: the file then reads as truncated
+    (``samtools quickcheck`` fails on it), not as a whole BAM file.
 
     :meth:`write` first waits until the bytes written before are compressed:
     the GPU holds those of two groups at most (one compressed while the next
@@ -212,7 +214,8 @@ class BamWriter:
         self._stream.synchronize()
         self._fh.write(memoryview(self._host)[:n])
 
-    def close(self) -> None:
+    def close(self, complete: bool = True) -> None:
+        """Write the rest, then the EOF block unless ``complete`` is false (the caller failed)."""
         from cubam.bgzf import EOF_BLOCK
 
         if self._fh.closed:
@@ -220,6 +223,8 @@ class BamWriter:
         try:
             self._q.put(None)
             self._thread.join()
+            if not complete:
+                return  # the caller's error is the one to raise
             if self._err is not None:
                 raise self._err
             self._fh.write(EOF_BLOCK)
@@ -229,5 +234,5 @@ class BamWriter:
     def __enter__(self) -> BamWriter:
         return self
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, *exc) -> None:
+        self.close(complete=exc_type is None)
