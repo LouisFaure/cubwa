@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import cache
 
 SOURCE = r"""
@@ -1972,7 +1973,15 @@ extern "C" __global__ void bam_records(int paired, int n_reads, const long long*
 #define KSW_XSTART 0x80000
 #define SW_SLEN ((MAX_LEN + 7) / 8)  // segments at most (i16: 8 lanes)
 
-struct KswR { int score, te, qe, score2, te2, tb, qb; };
+struct KswR { int score, te, qe, score2, te2, tb, qb, rows; };
+
+#ifdef CUBWA_STATS
+__device__ unsigned long long cubwa_stats[16];
+#define STAT_ADD(i, v) \
+    do { if ((threadIdx.x & 31) == 0) atomicAdd(&cubwa_stats[i], (unsigned long long)(v)); } while (0)
+#else
+#define STAT_ADD(i, v) do { } while (0)
+#endif
 
 struct SwBuf {        // this warp's buffers
     int *H0, *H1, *E, *Hmax;  // [segment * 16 + lane], SW_SLEN segments each
@@ -2002,7 +2011,7 @@ __device__ KswR ksw_sw_warp(int size, int qlen, const unsigned char* q, int q_st
         for (int j = 0; j < slen; ++j) { E[j * 16 + lane] = 0; H0[j * 16 + lane] = 0; Hmax[j * 16 + lane] = 0; }
     __syncwarp();
     KswR r;
-    r.score = 0; r.te = r.qe = r.score2 = r.te2 = r.tb = r.qb = -1;
+    r.score = 0; r.te = r.qe = r.score2 = r.te2 = r.tb = r.qb = -1; r.rows = 0;
     int gmax = 0, te = -1, n_b = 0;
     for (int i = 0; i < tlen; ++i) {
         int tb = i < t_rev ? t[t_step * i] : t_base[i];
@@ -2133,9 +2142,10 @@ __device__ KswR ksw_u8_warp(int qlen, const unsigned char* q, int q_step, int tl
         H0[j] = H1[j] = E[j] = Hmax[j] = 0;
     }
     KswR r;
-    r.score = 0; r.te = r.qe = r.score2 = r.te2 = r.tb = r.qb = -1;
-    int gmax = 0, te = -1, n_b = 0, last_v = 0, last_i = -2;
+    r.score = 0; r.te = r.qe = r.score2 = r.te2 = r.tb = r.qb = -1; r.rows = 0;
+    int gmax = 0, te = -1, n_b = 0, last_v = 0, last_i = -2, n_rows = 0;
     for (int i = 0; i < tlen; ++i) {
+        ++n_rows;
         int tb = i < t_rev ? t[t_step * i] : t_base[i];
         int hl = 0;
 #pragma unroll
@@ -2202,6 +2212,7 @@ __device__ KswR ksw_u8_warp(int qlen, const unsigned char* q, int q_step, int tl
     }
     r.score = gmax + shift < 255 ? gmax : 255;
     r.te = te;
+    r.rows = n_rows;
     if (r.score != 255) {
         // qe: the smallest query position holding the maximum of Hmax (padding included, as in ksw.c)
         int best = -1;
@@ -2238,12 +2249,19 @@ __device__ KswR ksw_align2_warp(int qlen, const unsigned char* q, int tlen, cons
                                 int xtra, SwBuf& sb) {
     int size = (xtra & KSW_XBYTE) ? 1 : 2;
     bool u8 = size == 1 && qlen <= SW_NSEG_U8 * 16;
+#ifdef CUBWA_STATS
+    long long c0 = clock64();
+    struct Done { long long c0; ~Done() { STAT_ADD(4, clock64() - c0); } } done_{c0};
+#endif
+    STAT_ADD(0, 1); STAT_ADD(7, (qlen + 15) / 16);
     KswR r = u8 ? ksw_u8_warp(qlen, q, 1, tlen, t, 1, 0, t, o, xtra, sb)
                 : ksw_sw_warp(size, qlen, q, 1, tlen, t, 1, 0, t, o, xtra, sb);
+    STAT_ADD(1, r.rows);
     if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) return r;
     int stop = KSW_XSTOP | r.score;
     KswR rr = u8 ? ksw_u8_warp(r.qe + 1, q + r.qe, -1, tlen, t + r.te, -1, r.te + 1, t, o, stop, sb)
                  : ksw_sw_warp(size, r.qe + 1, q + r.qe, -1, tlen, t + r.te, -1, r.te + 1, t, o, stop, sb);
+    STAT_ADD(2, 1); STAT_ADD(3, rr.rows);
     if (r.score == rr.score) { r.tb = r.te - rr.te; r.qb = r.qe - rr.qe; }
     return r;
 }
@@ -2410,8 +2428,14 @@ __device__ int matesw_warp(const PeCtx& c, const Pes* pes, const Reg& a, int l_m
         }
         if (n) {
             int m = *ma_n;
+#ifdef CUBWA_STATS
+            long long c1 = clock64();
+#endif
             if (lane == 0)
                 m = sort_dedup_patch(c.o, c.max_chain_gap, c.mask_level_redun, l_pac, 0, 0, m, ma, 0, 0, 0, 0);
+#ifdef CUBWA_STATS
+            STAT_ADD(6, clock64() - c1);
+#endif
             *ma_n = __shfl_sync(0xffffffffu, m, 0);
             __syncwarp();
         }
@@ -2511,7 +2535,8 @@ extern "C" __global__ void pe_rescue(int n_pairs, const unsigned char* seqs, con
                                      long long l_pac, const long long* ctg_off, const long long* ctg_len, int n_ctg,
                                      const signed char* mat, const int* iopt, const int* ioo, const float* foo,
                                      double coef_fac, const int* ipe, float mask_level_redun,
-                                     unsigned char* wscratch, long long wscratch_bytes, int ref_cap, int* err) {
+                                     unsigned char* wscratch, long long wscratch_bytes, int ref_cap, int* err,
+                                     const int* plist) {
     __shared__ int sh[4 * SW_SLEN * 16 * 2];  // two warps per block (ksw_i16)
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -2531,7 +2556,11 @@ extern "C" __global__ void pe_rescue(int n_pairs, const unsigned char* seqs, con
     unsigned char* ref = ws + 8LL * ref_cap;
     unsigned char* seqbuf = ref + ref_cap + 16;
     Reg* bcopy = (Reg*)(seqbuf + ((MAX_LEN + 16 + 15) / 16) * 16);
-    for (long long p = gw; p < n_pairs; p += n_warps) {
+#ifdef CUBWA_STATS
+    long long c_start = clock64();
+#endif
+    for (long long pi = gw; pi < n_pairs; pi += n_warps) {
+        long long p = plist ? plist[pi] : pi;
         long long rd[2] = {2 * p, 2 * p + 1};
         Reg* a[2] = {regs + rstart[rd[0]], regs + rstart[rd[1]]};
         int na[2] = {n_reg[rd[0]], n_reg[rd[1]]};
@@ -2552,6 +2581,553 @@ extern "C" __global__ void pe_rescue(int n_pairs, const unsigned char* seqs, con
         __syncwarp();
         if (lane == 0) { n_reg[rd[0]] = na[0]; n_reg[rd[1]] = na[1]; }
         __syncwarp();
+    }
+#ifdef CUBWA_STATS
+    STAT_ADD(5, clock64() - c_start);
+#endif
+}
+
+// ---- mate rescue in three steps: the SW jobs of every pair (rescue_plan), the SW (module _sw, or sw_jobs_warp),
+// then mem_matesw replayed on their results (pe_rescue_warp). A pair whose replay needs a job the plan left out
+// is flagged, and pe_rescue redoes it.
+
+struct SwJob { long long rb, re; int read, pair, key, pad; };  // key: i << 20 | j << 2 | orientation
+struct SwOut { int score, te, qe, score2, te2, tb, qb, status; };
+
+// The window of mem_matesw for region a and orientation r: rb, re, and bwa's rid (kept across orientations)
+__device__ __forceinline__ void matesw_window(const PeCtx& c, const Pes* pes, const Reg& a, int l_ms, int r,
+                                              long long* rb_, long long* re_, int* rid_keep) {
+    long long l_pac = c.l_pac;
+    int is_rev = (r >> 1 != (r & 1)), is_larger = !(r >> 1);
+    long long rb, re;
+    if (!is_rev) {
+        rb = is_larger ? a.rb + pes[r].low : a.rb - pes[r].high;
+        re = (is_larger ? a.rb + pes[r].high : a.rb - pes[r].low) + l_ms;
+    } else {
+        rb = (is_larger ? a.rb + pes[r].low : a.rb - pes[r].high) - l_ms;
+        re = is_larger ? a.rb + pes[r].high : a.rb - pes[r].low;
+    }
+    if (rb < 0) rb = 0;
+    if (re > l_pac << 1) re = l_pac << 1;
+    if (rb < re) {  // bns_fetch_seq
+        long long mid = (rb + re) >> 1;
+        int rid = pos2rid(c.ctg_off, c.n_ctg, l_pac, depos(l_pac, mid));
+        long long far_beg = c.ctg_off[rid], far_end = far_beg + c.ctg_len[rid];
+        if (mid >= l_pac) {
+            long long t = far_beg;
+            far_beg = (l_pac << 1) - far_end;
+            far_end = (l_pac << 1) - t;
+        }
+        rb = rb > far_beg ? rb : far_beg;
+        re = re < far_end ? re : far_end;
+        *rid_keep = rid;
+    }
+    *rb_ = rb; *re_ = re;
+}
+
+// skip[] of mem_matesw: orientations that failed, or where the mate already has a hit in range
+__device__ __forceinline__ int matesw_skip(const PeCtx& c, const Pes* pes, const Reg& a, const Reg* ma, int ma_n,
+                                           int* skip) {
+    for (int r = 0; r < 4; ++r) skip[r] = pes[r].failed ? 1 : 0;
+    for (int i = 0; i < ma_n; ++i) {
+        long long dist;
+        int r = infer_dir(c.l_pac, a.rb, ma[i].rb, &dist);
+        if (dist >= pes[r].low && dist <= pes[r].high) skip[r] = 1;
+    }
+    return skip[0] + skip[1] + skip[2] + skip[3] == 4;
+}
+
+__device__ void pe_ctx(PeCtx& c, const signed char* mat, const int* iopt, const int* ioo, const float* foo,
+                       double coef_fac, const int* ipe, float mask_level_redun, const unsigned char* pac,
+                       long long l_pac, const long long* ctg_off, const long long* ctg_len, int n_ctg) {
+    load_opt(c.o, mat, iopt);
+    load_out_opt(c.oo, ioo, foo, coef_fac);
+    c.pen_unpaired = ipe[0]; c.max_matesw = ipe[1]; c.max_chain_gap = ipe[2]; c.flag = ipe[3];
+    c.mask_level_redun = mask_level_redun;
+    c.l_pac = l_pac; c.pac = pac; c.ctg_off = ctg_off; c.ctg_len = ctg_len; c.n_ctg = n_ctg;
+}
+
+// The SW jobs mem_matesw may run for a pair, one thread per pair: with jobs null, their count (n_jobs[p]);
+// else written at jstart[p]. Orientations are skipped against the mate's hits before rescue.
+extern "C" __global__ void rescue_plan(int n_pairs, const long long* rstart, const int* n_reg, const Reg* regs,
+                                       const int* lens, const Pes* pes_all, const int* pair_batch, long long l_pac,
+                                       const long long* ctg_off, const long long* ctg_len, int n_ctg,
+                                       const signed char* mat, const int* iopt, const int* ioo, const float* foo,
+                                       double coef_fac, const int* ipe, int* n_jobs, const long long* jstart,
+                                       SwJob* jobs) {
+    long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_pairs) return;
+    PeCtx c;
+    pe_ctx(c, mat, iopt, ioo, foo, coef_fac, ipe, 0.f, 0, l_pac, ctg_off, ctg_len, n_ctg);
+    int n = 0;
+    if (!(c.flag & MEM_F_NO_RESCUE)) {
+        const Pes* pes = pes_all + 4 * pair_batch[p];
+        for (int i = 0; i < 2; ++i) {
+            long long rd = 2 * p + i, rm = 2 * p + !i;
+            const Reg* a = regs + rstart[rd];
+            const Reg* ma = regs + rstart[rm];
+            int na = n_reg[rd], nma = n_reg[rm], l_ms = lens[rm], nb = 0;
+            for (int k = 0; k < na && nb < c.max_matesw; ++k) {
+                if (a[k].score < a[0].score - c.pen_unpaired) continue;
+                int skip[4];
+                if (!matesw_skip(c, pes, a[k], ma, nma, skip)) {
+                    int rid_keep = -1;
+                    for (int r = 0; r < 4; ++r) {
+                        if (skip[r]) continue;
+                        long long rb, re;
+                        matesw_window(c, pes, a[k], l_ms, r, &rb, &re, &rid_keep);
+                        if (a[k].rid == rid_keep && re - rb >= c.oo.min_seed_len) {
+                            if (jobs) {
+                                SwJob& j = jobs[jstart[p] + n];
+                                j.rb = rb; j.re = re; j.read = (int)rm; j.pair = (int)p;
+                                j.key = i << 20 | nb << 2 | r; j.pad = 0;
+                            }
+                            ++n;
+                        }
+                    }
+                }
+                ++nb;
+            }
+        }
+    }
+    if (!jobs) n_jobs[p] = n;
+}
+
+// ksw_align2 of the listed jobs with the warp code (16-bit scores, or rows the thread code could not keep):
+// one warp per job, with per-warp scratch as pe_rescue.
+extern "C" __global__ void sw_jobs_warp(int n_list, const int* list, const SwJob* jobs, const unsigned char* seqs,
+                                        const long long* off, const int* lens, const unsigned char* pac,
+                                        long long l_pac, const signed char* mat, const int* iopt, int min_seed_len,
+                                        unsigned char* wscratch, long long wscratch_bytes, int ref_cap, SwOut* out,
+                                        int* err) {
+    __shared__ int sh[4 * SW_SLEN * 16 * 2];  // two warps per block
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    long long gw = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    long long n_warps = ((long long)gridDim.x * blockDim.x) >> 5;
+    Opt o;
+    load_opt(o, mat, iopt);
+    SwBuf sb;
+    sb.H0 = sh + w * 4 * SW_SLEN * 16; sb.H1 = sb.H0 + SW_SLEN * 16; sb.E = sb.H1 + SW_SLEN * 16;
+    sb.Hmax = sb.E + SW_SLEN * 16;
+    unsigned char* ws = wscratch + gw * wscratch_bytes;
+    sb.b = (unsigned long long*)ws; sb.b_cap = ref_cap;
+    unsigned char* ref = ws + 8LL * ref_cap;
+    unsigned char* seqbuf = ref + ref_cap + 16;
+    for (long long li = gw; li < n_list; li += n_warps) {
+        int t = list[li];
+        SwJob jb = jobs[t];
+        int r = jb.key & 3, is_rev = (r >> 1 != (r & 1));
+        int l_ms = lens[jb.read];
+        const unsigned char* ms = seqs + off[jb.read];
+        const unsigned char* seq = ms;
+        if (is_rev) {
+            for (int i = lane; i < l_ms; i += 32) seqbuf[l_ms - 1 - i] = ms[i] < 4 ? 3 - ms[i] : 4;
+            seq = seqbuf;
+        }
+        long long tlen = jb.re - jb.rb;
+        if (tlen > ref_cap) { atomicExch(err, 2); continue; }
+        for (long long k = lane; k < tlen; k += 32) ref[k] = (unsigned char)ref_base(pac, l_pac, jb.rb + k);
+        __syncwarp();
+        int xtra = KSW_XSUBO | KSW_XSTART | (l_ms * o.a < 250 ? KSW_XBYTE : 0) | (min_seed_len * o.a);
+        KswR a = ksw_align2_warp(l_ms, seq, (int)tlen, ref, o, xtra, sb);
+        if (a.score2 == -2) atomicExch(err, 4);
+        if (lane == 0) {
+            SwOut v;
+            v.score = a.score; v.te = a.te; v.qe = a.qe; v.score2 = a.score2; v.te2 = a.te2; v.tb = a.tb;
+            v.qb = a.qb; v.status = 0;
+            out[t] = v;
+        }
+        __syncwarp();
+    }
+}
+
+// mem_matesw replayed on the SW results, one warp per pair. The list of the mate being rescued lives in shared
+// memory: an append-only store of its regions (the structs stay in global memory, new hits appended), the fields
+// rescue reads, and the list as store indices: order (bwa's array) and rorder (by end, kept once deduplicated).
+//
+// mem_sort_dedup_patch (without patching, as in mem_matesw) is replayed in two ways:
+// - in full: bwa's introsort on keys and indices (the same comparisons, so the same order as sorting the structs),
+//   then its redundancy loop, warp-parallel over the earlier hits of each hit;
+// - incrementally, when one hit b joins a list this function has already deduplicated (pairwise non-redundant,
+//   no duplicates, sorted) and no two regions end at the same position: only pairs with b can be redundant, and
+//   every order is unique, so the result is b's own scan back and the scans that reach b, without sorting.
+// A dedup of an unchanged deduplicated list changes nothing but n_comp.
+struct RescueList {
+    long long *rb, *re;
+    unsigned long long* key;
+    int *qb, *qe, *score, *rid;
+    unsigned short *order, *rorder;
+    unsigned char* nc1;  // n_comp set to 1 by a dedup
+};
+
+__device__ RescueList rescue_list(unsigned char* sm, int s_cap) {
+    RescueList L;
+    L.rb = (long long*)sm; L.re = L.rb + s_cap; L.key = (unsigned long long*)(L.re + s_cap);
+    L.qb = (int*)(L.key + s_cap); L.qe = L.qb + s_cap; L.score = L.qe + s_cap; L.rid = L.score + s_cap;
+    L.order = (unsigned short*)(L.rid + s_cap); L.rorder = L.order + s_cap;
+    L.nc1 = (unsigned char*)(L.rorder + s_cap);
+    return L;
+}
+
+__device__ __forceinline__ void rescue_put(RescueList& L, int k, const Reg& r) {
+    L.rb[k] = r.rb; L.re[k] = r.re; L.qb[k] = r.qb; L.qe[k] = r.qe; L.score[k] = r.score; L.rid[k] = r.rid;
+    L.nc1[k] = 0;
+}
+
+// the test of mem_sort_dedup_patch: q before p by end, one of them redundant
+__device__ __forceinline__ bool rescue_redundant(const RescueList& L, int q, int p, float mlr) {
+    long long orr = L.re[q] - L.rb[p];
+    long long oq = L.qb[q] < L.qb[p] ? L.qe[q] - L.qb[p] : L.qe[p] - L.qb[q];
+    long long mr = L.re[q] - L.rb[q] < L.re[p] - L.rb[p] ? L.re[q] - L.rb[q] : L.re[p] - L.rb[p];
+    long long mq = L.qe[q] - L.qb[q] < L.qe[p] - L.qb[p] ? L.qe[q] - L.qb[q] : L.qe[p] - L.qb[p];
+    return orr > mlr * mr && oq > mlr * mq;
+}
+
+__device__ __forceinline__ bool rescue_ars_lt(const RescueList& L, int x, int y) {  // mem_ars
+    return L.score[x] > L.score[y] ||
+           (L.score[x] == L.score[y] && (L.rb[x] < L.rb[y] || (L.rb[x] == L.rb[y] && L.qb[x] < L.qb[y])));
+}
+
+__device__ __forceinline__ bool rescue_alive(const RescueList& L, int x) { return L.qe[x] > L.qb[x]; }
+
+// in-place: keep src[t] (t < n) for which keep holds, in order; returns how many
+template <typename Keep>
+__device__ int warp_compact(unsigned short* a, int n, Keep keep) {
+    int lane = threadIdx.x & 31, m = 0;
+    for (int t0 = 0; t0 < n; t0 += 32) {
+        int t = t0 + lane;
+        unsigned short x = t < n ? a[t] : 0;
+        bool k = t < n && keep(x);
+        unsigned bal = __ballot_sync(0xffffffffu, k);
+        __syncwarp();
+        if (k) a[m + __popc(bal & ((1u << lane) - 1))] = x;
+        m += __popc(bal);
+        __syncwarp();
+    }
+    return m;
+}
+
+// insert x at position pos of a[0, n)
+__device__ void warp_insert(unsigned short* a, int n, int pos, unsigned short x) {
+    int lane = threadIdx.x & 31;
+    for (int t1 = n; t1 > pos; t1 -= 32) {  // shift a[pos, n) right, from the end
+        int t = t1 - 1 - lane;
+        unsigned short v = t >= pos ? a[t] : 0;
+        __syncwarp();
+        if (t >= pos) a[t + 1] = v;
+        __syncwarp();
+    }
+    if (lane == 0) a[pos] = x;
+    __syncwarp();
+}
+
+// flag: some two regions of rorder end at the same position
+__device__ bool rescue_end_ties(const RescueList& L, int n) {
+    int lane = threadIdx.x & 31;
+    bool tie = false;
+    for (int t = lane + 1; t < n; t += 32) tie |= L.re[L.rorder[t]] == L.re[L.rorder[t - 1]];
+    return __any_sync(0xffffffffu, tie);
+}
+
+// mem_sort_dedup_patch with query = 0 on order[0, n), in full; sets rorder; returns the new n
+__device__ int rescue_dedup_full(const PeCtx& c, RescueList& L, int n) {
+    int lane = threadIdx.x & 31;
+    if (n <= 1) {
+        if (n == 1 && lane == 0) L.rorder[0] = L.order[0];
+        __syncwarp();
+        return n;
+    }
+    for (int t = lane; t < n; t += 32) {
+        int e = L.order[t];
+        L.key[t] = (unsigned long long)L.re[e] << 16 | (unsigned)e;
+        L.nc1[e] = 1;
+    }
+    __syncwarp();
+    if (lane == 0)
+        ks_introsort(n, L.key, [](unsigned long long x, unsigned long long y) { return (x >> 16) < (y >> 16); });
+    __syncwarp();
+    float mlr = c.mask_level_redun;
+    const unsigned long long* key = L.key;
+    for (int i = 1; i < n; ++i) {
+        int p = (int)(key[i] & 0xffff), p1 = (int)(key[i - 1] & 0xffff);
+        if (L.rid[p] != L.rid[p1] || L.rb[p] >= L.re[p1] + c.max_chain_gap) continue;
+        for (int jb = i - 1; jb >= 0; jb -= 32) {  // q from i - 1 down, 32 at a time
+            int j = jb - lane, q = j >= 0 ? (int)(key[j] & 0xffff) : 0;
+            bool in = j >= 0 && L.rid[p] == L.rid[q] && L.rb[p] < L.re[q] + c.max_chain_gap;
+            bool red = in && L.qe[q] != L.qb[q] && rescue_redundant(L, q, p, mlr);
+            bool stop = red && L.score[p] < L.score[q];
+            unsigned brk = __ballot_sync(0xffffffffu, !in);
+            int lim = brk ? __ffs(brk) - 1 : 32;
+            unsigned below = lim == 32 ? 0xffffffffu : (1u << lim) - 1;
+            unsigned sm = __ballot_sync(0xffffffffu, stop) & below;
+            int end = sm ? __ffs(sm) - 1 : lim;
+            __syncwarp();
+            if (red && lane < end) L.qe[q] = L.qb[q];  // q redundant: removed
+            if (sm && lane == 0) L.qe[p] = L.qb[p];   // p redundant: removed, and its scan ends
+            __syncwarp();
+            if (sm || lim < 32) break;
+        }
+    }
+    for (int t = lane; t < n; t += 32) L.rorder[t] = (unsigned short)(key[t] & 0xffff);
+    __syncwarp();
+    int m = warp_compact(L.rorder, n, [&](unsigned short x) { return rescue_alive(L, x); });
+    for (int t = lane; t < m; t += 32) L.order[t] = L.rorder[t];
+    __syncwarp();
+    if (lane == 0) ks_introsort(m, L.order, [&](unsigned short x, unsigned short y) { return rescue_ars_lt(L, x, y); });
+    __syncwarp();
+    for (int t = lane + 1; t < m; t += 32) {  // the same score, rb and qb as the one before: removed
+        int x = L.order[t], y = L.order[t - 1];
+        if (L.score[x] == L.score[y] && L.rb[x] == L.rb[y] && L.qb[x] == L.qb[y]) L.qe[x] = L.qb[x];
+    }
+    __syncwarp();
+    // order[0] stays, as in bwa
+    int first = L.order[0];
+    int k = warp_compact(L.order, m, [&](unsigned short x) { return x == first || rescue_alive(L, x); });
+    warp_compact(L.rorder, m, [&](unsigned short x) { return x == first || rescue_alive(L, x); });
+    return k;
+}
+
+// The dedup after hit e joins the deduplicated list order[0, n) (n >= 1), incrementally; returns the new n, or
+// -1 when an order is not unique (the caller then inserts e and dedups in full).
+__device__ int rescue_dedup_add(const PeCtx& c, RescueList& L, int n, int e) {
+    int lane = threadIdx.x & 31;
+    float mlr = c.mask_level_redun;
+    long long gap = c.max_chain_gap;
+    bool tie = false;
+    int below = 0;  // regions ending before e
+    long long maxlen = 0;
+    for (int t = lane; t < n; t += 32) {
+        int x = L.order[t];
+        tie |= L.re[x] == L.re[e] || (L.score[x] == L.score[e] && L.rb[x] == L.rb[e] && L.qb[x] == L.qb[e]);
+        below += L.re[x] < L.re[e];
+        maxlen = L.re[x] - L.rb[x] > maxlen ? L.re[x] - L.rb[x] : maxlen;
+    }
+    if (__any_sync(0xffffffffu, tie)) return -1;
+    below = __reduce_add_sync(0xffffffffu, below);
+    for (int o = 16; o; o >>= 1) {
+        long long v = __shfl_xor_sync(0xffffffffu, maxlen, o);
+        maxlen = v > maxlen ? v : maxlen;
+    }
+    for (int t = lane; t < n; t += 32) L.nc1[L.order[t]] = 1;
+    L.nc1[e] = 1;
+    __syncwarp();
+    int ib = below;
+    bool e_alive = true;
+    // e's own scan back over rorder[ib - 1], rorder[ib - 2], ...
+    if (ib > 0) {
+        int p1 = L.rorder[ib - 1];
+        if (!(L.rid[e] != L.rid[p1] || L.rb[e] >= L.re[p1] + gap)) {
+            for (int jb = ib - 1; jb >= 0; jb -= 32) {
+                int j = jb - lane, q = j >= 0 ? L.rorder[j] : 0;
+                bool in = j >= 0 && L.rid[e] == L.rid[q] && L.rb[e] < L.re[q] + gap;
+                bool red = in && rescue_redundant(L, q, e, mlr);
+                bool stop = red && L.score[e] < L.score[q];
+                unsigned brk = __ballot_sync(0xffffffffu, !in);
+                int lim = brk ? __ffs(brk) - 1 : 32;
+                unsigned bl = lim == 32 ? 0xffffffffu : (1u << lim) - 1;
+                unsigned sm = __ballot_sync(0xffffffffu, stop) & bl;
+                int end = sm ? __ffs(sm) - 1 : lim;
+                __syncwarp();
+                if (red && lane < end) L.qe[q] = L.qb[q];
+                __syncwarp();
+                if (sm) { e_alive = false; break; }
+                if (lim < 32) break;
+            }
+        }
+    }
+    // the scans of the regions after e that reach e (same contig all the way, start before e's end + gap)
+    if (e_alive) {
+        for (int kb = ib; kb < n; kb += 32) {
+            int k = kb + lane, p = k < n ? L.rorder[k] : 0;  // rorder[k] follows e
+            bool same = k < n && L.rid[p] == L.rid[e];
+            unsigned run = __ballot_sync(0xffffffffu, !same);
+            int lim = run ? __ffs(run) - 1 : 32;  // the contig changes there: no later scan passes it
+            bool reach = lane < lim && L.rb[p] < L.re[e] + gap;
+            bool red = reach && rescue_redundant(L, e, p, mlr);
+            bool kill_e = red && L.score[p] >= L.score[e];
+            unsigned ke = __ballot_sync(0xffffffffu, kill_e);
+            int end = ke ? __ffs(ke) - 1 : 32;
+            __syncwarp();
+            if (red && !kill_e && lane < end) L.qe[p] = L.qb[p];  // p redundant with e: removed
+            __syncwarp();
+            if (ke) { e_alive = false; break; }
+            if (lim < 32) break;
+            bool far = k >= n || L.re[p] - maxlen >= L.re[e] + gap;  // no later region starts early enough
+            if (__all_sync(0xffffffffu, far)) break;
+        }
+    }
+    if (!e_alive) L.qe[e] = L.qb[e];
+    __syncwarp();
+    int m = warp_compact(L.order, n, [&](unsigned short x) { return rescue_alive(L, x); });
+    warp_compact(L.rorder, n, [&](unsigned short x) { return rescue_alive(L, x); });
+    if (e_alive) {
+        int pa = 0, pr = 0;
+        for (int t = lane; t < m; t += 32) {
+            pa += rescue_ars_lt(L, L.order[t], e);
+            pr += L.re[L.rorder[t]] < L.re[e];
+        }
+        pa = __reduce_add_sync(0xffffffffu, pa);
+        pr = __reduce_add_sync(0xffffffffu, pr);
+        warp_insert(L.order, m, pa, (unsigned short)e);
+        warp_insert(L.rorder, m, pr, (unsigned short)e);
+        ++m;
+    }
+    return m;
+}
+
+// The regions of the list in order, written back to the store (through this warp's scratch)
+__device__ void rescue_write(RescueList& L, int n, Reg* store, Reg* scratch) {
+    int lane = threadIdx.x & 31;
+    const int W = sizeof(Reg) / 4;
+    for (int t = 0; t < n; ++t) {
+        int e = L.order[t];
+        if (lane < W) ((int*)(scratch + t))[lane] = ((const int*)(store + e))[lane];
+    }
+    __syncwarp();
+    for (int t = lane; t < n; t += 32)
+        if (L.nc1[L.order[t]]) scratch[t].n_comp = 1;
+    __syncwarp();
+    for (int t = 0; t < n; ++t)
+        if (lane < W) ((int*)(store + t))[lane] = ((const int*)(scratch + t))[lane];
+    __syncwarp();
+}
+
+struct RescueState {
+    int n, s_used, dirty;
+    int post;  // the list is the output of a dedup here: rorder valid, sorted, no duplicates
+    int ties;  // (when post) two regions end at the same position
+};
+
+// mem_matesw of region x of read i (its index j among the regions rescue starts from) into the list;
+// returns 1 when the plan left out a job this needs
+__device__ int matesw_list(const PeCtx& c, const Pes* pes, const Reg& x, int i, int j, int l_ms, RescueList& L,
+                           RescueState& st, int s_room, Reg* store, const SwJob* jobs, const SwOut* res,
+                           long long* ptr, long long jend, int* err) {
+    int lane = threadIdx.x & 31;
+    long long l_pac = c.l_pac;
+    unsigned sk = 0;
+    for (int r = 0; r < 4; ++r) sk |= (pes[r].failed ? 1u : 0u) << r;
+    for (int t = lane; t < st.n; t += 32) {
+        long long dist;
+        int r = infer_dir(l_pac, x.rb, L.rb[L.order[t]], &dist);
+        if (dist >= pes[r].low && dist <= pes[r].high) sk |= 1u << r;
+    }
+    sk = __reduce_or_sync(0xffffffffu, sk);
+    if (sk == 15) return 0;
+    int n_sw = 0, rid_keep = -1;
+    for (int r = 0; r < 4; ++r) {
+        if (sk >> r & 1) continue;
+        int is_rev = (r >> 1 != (r & 1));
+        long long rb, re;
+        bool done = false;  // this orientation's dedup is done
+        matesw_window(c, pes, x, l_ms, r, &rb, &re, &rid_keep);
+        if (x.rid == rid_keep && re - rb >= c.oo.min_seed_len) {
+            int key = i << 20 | j << 2 | r;
+            while (*ptr < jend && jobs[*ptr].key < key) ++*ptr;
+            if (*ptr >= jend || jobs[*ptr].key != key || jobs[*ptr].rb != rb || jobs[*ptr].re != re) return 1;
+            SwOut aln = res[*ptr];
+            if (aln.score >= c.oo.min_seed_len && aln.qb >= 0) {
+                if (st.s_used >= s_room) { atomicExch(err, 3); return 0; }
+                Reg b;
+                memset(&b, 0, sizeof(Reg));
+                b.rid = x.rid; b.is_alt = x.is_alt;
+                b.qb = is_rev ? l_ms - (aln.qe + 1) : aln.qb;
+                b.qe = is_rev ? l_ms - aln.qb : aln.qe + 1;
+                b.rb = is_rev ? (l_pac << 1) - (rb + aln.te + 1) : rb + aln.tb;
+                b.re = is_rev ? (l_pac << 1) - (rb + aln.tb) : rb + aln.te + 1;
+                b.score = aln.score; b.csub = aln.score2; b.secondary = -1;
+                long long rl = b.re - b.rb, ql = b.qe - b.qb;
+                b.seedcov = (int)((rl < ql ? rl : ql) >> 1);
+                int e = st.s_used++;
+                if (lane == 0) { store[e] = b; rescue_put(L, e, b); }
+                __syncwarp();
+                st.dirty = 1;
+                int m = st.post && !st.ties && st.n >= 1 ? rescue_dedup_add(c, L, st.n, e) : -1;
+                if (m >= 0) {
+                    st.n = m;
+                    done = true;
+                } else {  // insert before the first region of lower score, as bwa does
+                    int pos = st.n;
+                    for (int t0 = 0; t0 < st.n; t0 += 32) {
+                        int t = t0 + lane;
+                        unsigned bal = __ballot_sync(0xffffffffu, t < st.n && L.score[L.order[t]] < b.score);
+                        if (bal) { pos = t0 + __ffs(bal) - 1; break; }
+                    }
+                    warp_insert(L.order, st.n, pos, (unsigned short)e);
+                    ++st.n;
+                    st.post = 0;
+                }
+            }
+            ++n_sw;
+        }
+        if (n_sw && !done) {  // bwa dedups after each SW, hit or not
+            if (st.n > 1) st.dirty = 1;
+            if (st.post) {  // no change but n_comp
+                if (st.n > 1)
+                    for (int t = lane; t < st.n; t += 32) L.nc1[L.order[t]] = 1;
+                __syncwarp();
+            } else {
+                st.n = rescue_dedup_full(c, L, st.n);
+                st.post = 1;
+                st.ties = rescue_end_ties(L, st.n);
+            }
+        }
+    }
+    return 0;
+}
+
+// mem_sam_pe, part 1: mate rescue of the listed pairs, one warp per pair (persistent warps taking pairs from
+// *head in list order). Regions to rescue from: as before rescue (rstart0, n_reg0, regs0); hits go to regs (room
+// reg_cap, count n_reg). Dynamic shared memory: the list of one read, s_cap regions at most.
+extern "C" __global__ void pe_rescue_warp(int n_list, const int* plist, int* head, const long long* rstart0,
+                                          const int* n_reg0, const Reg* regs0, const long long* rstart, int* n_reg,
+                                          const int* reg_cap, Reg* regs, const int* lens, const Pes* pes_all,
+                                          const int* pair_batch, long long l_pac, const long long* ctg_off,
+                                          const long long* ctg_len, int n_ctg, const signed char* mat,
+                                          const int* iopt, const int* ioo, const float* foo, double coef_fac,
+                                          const int* ipe, float mask_level_redun, const long long* jstart,
+                                          const SwJob* jobs, const SwOut* res, int* redo, int* err,
+                                          Reg* wscratch, int s_cap) {
+    extern __shared__ __align__(16) unsigned char rescue_sm[];
+    int lane = threadIdx.x & 31;
+    PeCtx c;
+    pe_ctx(c, mat, iopt, ioo, foo, coef_fac, ipe, mask_level_redun, 0, l_pac, ctg_off, ctg_len, n_ctg);
+    RescueList L = rescue_list(rescue_sm, s_cap);
+    Reg* scratch = wscratch + (long long)blockIdx.x * s_cap;
+    for (;;) {
+        int li = 0;
+        if (lane == 0) li = atomicAdd(head, 1);
+        li = __shfl_sync(0xffffffffu, li, 0);
+        if (li >= n_list) break;
+        long long p = plist[li];
+        const Pes* pes = pes_all + 4 * pair_batch[p];
+        long long ptr = jstart[p], jend = jstart[p + 1];
+        bool missing = false;
+        for (int i = 0; i < 2 && !missing; ++i) {
+            long long rd = 2 * p + i, rm = 2 * p + !i;
+            const Reg* a = regs0 + rstart0[rd];
+            Reg* store = regs + rstart[rm];
+            int na = n_reg0[rd], nb = 0, room = reg_cap[rm];
+            RescueState st;
+            st.n = st.s_used = n_reg[rm]; st.dirty = st.post = st.ties = 0;
+            for (int t = lane; t < st.n; t += 32) { rescue_put(L, t, store[t]); L.order[t] = (unsigned short)t; }
+            __syncwarp();
+            for (int k = 0; k < na && nb < c.max_matesw; ++k) {
+                if (a[k].score < a[0].score - c.pen_unpaired) continue;
+                Reg x = a[k];
+                if (matesw_list(c, pes, x, i, nb, lens[rm], L, st, room, store, jobs, res, &ptr, jend, err)) {
+                    missing = true;
+                    break;
+                }
+                ++nb;
+            }
+            if (!missing && st.dirty) {  // the list changed: write it back
+                rescue_write(L, st.n, store, scratch);
+                if (lane == 0) n_reg[rm] = st.n;
+            }
+            __syncwarp();
+        }
+        if (lane == 0) redo[p] = missing ? 1 : 0;
     }
 }
 
@@ -2705,7 +3281,8 @@ def module(max_len: int):
     """The kernels compiled for reads up to ``max_len`` bases."""
     import cupy as cp
 
-    return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DMAX_LEN={max_len}"))
+    extra = ("-DCUBWA_STATS",) if os.environ.get("CUBWA_STATS") else ()
+    return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DMAX_LEN={max_len}", *extra))
 
 
 def kernel(name: str, max_len: int):

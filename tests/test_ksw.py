@@ -93,3 +93,77 @@ def test_ksw_align2_matches_bwa(byte):
     bad = np.flatnonzero((got != want).any(axis=1))
     assert (want[:, 3] >= 0).any() and (want[:, 5] >= 0).any()  # score2 and starts are exercised
     assert bad.size == 0, f"{bad.size} jobs differ; first {bad[0]}: got {got[bad[0]]}, bwa {want[bad[0]]}"
+
+
+def _pack(seq: np.ndarray) -> np.ndarray:
+    """bwa's .pac: 4 bases per byte, the first in the high bits."""
+    pad = (-len(seq)) % 4
+    s = np.concatenate([seq, np.zeros(pad, np.uint8)]).reshape(-1, 4).astype(np.uint8)
+    return (s[:, 0] << 6 | s[:, 1] << 4 | s[:, 2] << 2 | s[:, 3]).astype(np.uint8)
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_sw_u8_jobs_match_bwa(seed):
+    """The thread-per-job ksw_align2 (u8) on windows of a packed reference, both strands, mates reversed or not."""
+    import cupy as cp
+
+    from cubwa import _sw
+    from cubwa.extend import score_matrix
+
+    rng = np.random.default_rng(seed)
+    qlen = 150 if seed == 1 else int(rng.integers(40, 240))
+    js = jobs(rng, 600, qlen)
+    for _, t in js:
+        t[t > 3] = 0  # the .pac holds 2-bit bases (bwa stores N as a random base)
+    for q, _ in js[::7]:
+        q[rng.integers(0, qlen, 3)] = 5  # '-' in the read
+    ref = np.concatenate([t for _, t in js])
+    l_pac = len(ref)
+    toff = np.cumsum([0] + [len(t) for _, t in js[:-1]])
+    mat = score_matrix(1, 4)
+    xtra = KSW_XSUBO | KSW_XSTART | 19 | KSW_XBYTE
+    sj = np.zeros(len(js), _sw.SW_JOB_DTYPE)
+    want = []
+    for k, (q, t) in enumerate(js):
+        r_or = k % 4
+        is_rev = (r_or >> 1) != (r_or & 1)
+        if k % 3 == 1:  # a window on the reverse strand: the reverse complement of t
+            rb = 2 * l_pac - (toff[k] + len(t))
+            tt = (3 - t[::-1]).astype(np.uint8)
+        else:
+            rb, tt = toff[k], t
+        qq = np.where(q[::-1] < 4, 3 - q[::-1], 4).astype(np.uint8) if is_rev else q
+        sj[k] = (rb, rb + len(t), k, k, r_or, 0)
+        want.append(bwa_ksw(qq, tt, mat, xtra))
+    want = np.array(want)
+    tables = _sw.score_tables(mat, 6, 1, 6, 1)
+    lut, hc, shift, mx_mat = tables
+    out = cp.zeros(len(js), _sw.SW_OUT_DTYPE)
+    fn = _sw.module(_sw.nseg_for(qlen)).get_function("sw_u8_jobs")
+    fn(
+        ((len(js) + 63) // 64,),
+        (64,),
+        (
+            np.int32(len(js)),
+            cp.asarray(sj),
+            cp.asarray(np.concatenate([q for q, _ in js])),
+            cp.asarray(np.cumsum([0] + [len(q) for q, _ in js[:-1]]), dtype=cp.int64),
+            cp.asarray([len(q) for q, _ in js], dtype=cp.int32),
+            cp.asarray(_pack(ref)),
+            np.int64(l_pac),
+            cp.asarray(lut),
+            cp.asarray(hc),
+            np.int32(shift),
+            np.int32(mx_mat),
+            np.int32(1),
+            np.int32(19),
+            out,
+        ),
+    )
+    o = out.get()
+    got = np.stack([o[f] for f in ("score", "te", "qe", "score2", "te2", "tb", "qb")], axis=1)
+    ok = o["status"] == 0
+    assert ok.mean() > 0.95
+    bad = np.flatnonzero(ok & (got != want).any(axis=1))
+    assert (want[:, 3] >= 0).any() and (want[:, 5] >= 0).any()
+    assert bad.size == 0, f"{bad.size} jobs differ; first {bad[0]}: got {got[bad[0]]}, bwa {want[bad[0]]}"

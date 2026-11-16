@@ -23,7 +23,10 @@ from .output import JOB_DTYPE, Jobs, _compact, _out_opt
 PES_DTYPE = np.dtype([("low", "<i4"), ("high", "<i4"), ("failed", "<i4"), ("avg", "<f8"), ("std", "<f8")], align=True)
 assert PES_DTYPE.itemsize == 32
 THREADS = 64
-MAX_WARPS = 108 * 16  # warps of pe_finalize; each loops over pairs with its own scratch
+# room (regions) of the mate lists of rescue in shared memory, by bucket, and the bytes per region there
+RESCUE_BUCKETS = (64, 256, 1024, 3584)
+RESCUE_BYTES = 8 * 3 + 4 * 4 + 2 * 2 + 1
+MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
 
 
 def _pes_of(isize: np.ndarray) -> tuple:
@@ -115,6 +118,134 @@ def _regrow(rr: ReadRegions, opt: MemOptions) -> tuple[ReadRegions, object]:
     return ReadRegions(regs=regs, start=start, count=rr.count.copy()), cap.astype(cp.int32)
 
 
+def _restore(rr: ReadRegions, rr0: ReadRegions, pairs) -> None:
+    """Put back the regions of both reads of these pairs as they were before rescue."""
+    import cupy as cp
+
+    reads = cp.stack([2 * pairs, 2 * pairs + 1], axis=1).reshape(-1).astype(cp.int64)
+    cnt = rr0.count[reads].astype(cp.int64)
+    first = cp.zeros(reads.shape[0] + 1, cp.int64)
+    cp.cumsum(cnt, out=first[1:])
+    owner = cp.repeat(cp.arange(reads.shape[0], dtype=cp.int64), cnt)
+    k = cp.arange(int(first[-1]), dtype=cp.int64) - first[:-1][owner]
+    rr.regs[rr.start[reads][owner] + k] = rr0.regs[rr0.start[reads][owner] + k]
+    rr.count[reads] = rr0.count[reads]
+
+
+def _rescue(
+    index: BwaIndex, batch, rr0: ReadRegions, rr: ReadRegions, cap, pes_gpu, pair_batch_gpu, pes, opt, consts
+) -> None:
+    """mem_matesw for every pair: the SW jobs of each pair, their alignments, then the rescue replayed on them.
+
+    Pairs whose replay needs a job the plan left out are redone by pe_rescue (one warp per pair)."""
+    import cupy as cp
+
+    from . import _sw
+
+    n_reads = len(batch)
+    n_pairs = n_reads // 2
+    mat, iopt, ioo, foo, coef_fac, ipe, ctg_off, ctg_len = consts
+    max_len = _kernels.len_bucket(int(batch.lengths.max()))
+    grid = ((n_pairs + THREADS - 1) // THREADS,)
+    plan_args = (
+        np.int32(n_pairs), rr0.start, rr0.count, rr0.regs, batch.lengths, pes_gpu, pair_batch_gpu,
+        np.int64(index.l_pac), ctg_off, ctg_len, np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
+    )  # fmt: skip
+    plan = _kernels.kernel("rescue_plan", max_len)
+    n_jobs = cp.zeros(n_pairs, cp.int32)
+    plan(grid, (THREADS,), (*plan_args, n_jobs, np.uint64(0), np.uint64(0)))
+    jstart = cp.zeros(n_pairs + 1, cp.int64)
+    cp.cumsum(n_jobs, out=jstart[1:])
+    n_sw = int(jstart[-1])
+    jobs = cp.empty(max(n_sw, 1), _sw.SW_JOB_DTYPE)
+    plan(grid, (THREADS,), (*plan_args, n_jobs, jstart, jobs))
+    res = cp.zeros(max(n_sw, 1), _sw.SW_OUT_DTYPE)
+    res["status"] = 2
+    tables = _sw.score_tables(score_matrix(opt.a, opt.b), opt.o_del, opt.e_del, opt.o_ins, opt.e_ins)
+    if n_sw and tables is not None:
+        lut, hc, shift, mx_mat = tables
+        _sw.module(_sw.nseg_for(int(batch.lengths.max()))).get_function("sw_u8_jobs")(
+            ((n_sw + 255) // 256,),
+            (256,),
+            (
+                np.int32(n_sw), jobs, batch.codes, batch.offsets, batch.lengths, index.pac, np.int64(index.l_pac),
+                cp.asarray(lut), cp.asarray(hc), np.int32(shift), np.int32(mx_mat), np.int32(opt.a),
+                np.int32(opt.min_seed_len * opt.a), res,
+            ),
+        )  # fmt: skip
+    err = cp.zeros(1, cp.int32)
+    ok = pes["failed"] == 0
+    span = int((pes["high"][ok] - pes["low"][ok]).max()) if ok.any() else 0
+    ref_cap = (span + max_len + 64 + 15) // 16 * 16
+    seqbuf = (max_len + 16 + 15) // 16 * 16
+    rest = cp.flatnonzero(res["status"][:n_sw] != 0).astype(cp.int32)
+    if rest.size:  # 16-bit scores, or more rows above minsc than the thread code keeps
+        per_warp = (8 * ref_cap + ref_cap + 16 + seqbuf + 15) // 16 * 16
+        n_warps = max(2, min(MAX_WARPS, int(rest.size) + int(rest.size) % 2))
+        _kernels.kernel("sw_jobs_warp", max_len)(
+            (n_warps // 2,),
+            (64,),
+            (
+                np.int32(rest.size), rest, jobs, batch.codes, batch.offsets, batch.lengths, index.pac,
+                np.int64(index.l_pac), mat, iopt, np.int32(opt.min_seed_len), cp.empty(n_warps * per_warp, cp.uint8),
+                np.int64(per_warp), np.int32(ref_cap), res, err,
+            ),
+        )  # fmt: skip
+    redo = cp.zeros(n_pairs, cp.int32)
+    listed = cp.flatnonzero(n_jobs).astype(cp.int32)  # pairs without SW jobs keep their regions
+    if listed.size:
+        room = cp.maximum(cap[2 * listed], cap[2 * listed + 1])
+        o = cp.argsort(-room)  # the largest lists first: they take longest
+        listed, room = listed[o], room[o].get()
+        fn = _kernels.kernel("pe_rescue_warp", max_len)
+        # first pair with room <= each bucket (room decreases along the list)
+        bounds = [int(np.searchsorted(-room, -x, side="left")) for x in RESCUE_BUCKETS]
+        end = len(room)
+        for s_cap, start in zip(RESCUE_BUCKETS, bounds, strict=True):
+            part, end = listed[start:end], start
+            if not part.size:
+                continue
+            smem = s_cap * RESCUE_BYTES
+            fn.max_dynamic_shared_size_bytes = smem
+            per_sm = max(1, min(32, (160 << 10) // (smem + 1024)))
+            n_blocks = min(int(part.size), 108 * per_sm)
+            head = cp.zeros(1, cp.int32)
+            fn(
+                (n_blocks,),
+                (32,),
+                (
+                    np.int32(part.size), part, head, rr0.start, rr0.count, rr0.regs, rr.start, rr.count, cap,
+                    rr.regs, batch.lengths, pes_gpu, pair_batch_gpu, np.int64(index.l_pac), ctg_off, ctg_len,
+                    np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
+                    np.float32(opt.mask_level_redun), jstart, jobs, res, redo, err,
+                    cp.empty(n_blocks * s_cap * REG_DTYPE.itemsize, cp.uint8), np.int32(s_cap),
+                ),
+                shared_mem=smem,
+            )  # fmt: skip
+        if bounds[-1]:  # lists too long for shared memory
+            redo[listed[: bounds[-1]]] = 1
+    del jobs, res
+    pairs = cp.flatnonzero(redo).astype(cp.int32)
+    if pairs.size:  # the slow path: the whole rescue of these pairs, one warp per pair
+        _restore(rr, rr0, pairs)
+        pair_cap = int((cap.reshape(-1, 2).sum(axis=1)).max())
+        per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * pair_cap + 64
+        per_warp = (per_warp + 15) // 16 * 16
+        n_warps = max(2, min(MAX_WARPS, int(pairs.size) + int(pairs.size) % 2))
+        _kernels.kernel("pe_rescue", max_len)(
+            (n_warps // 2,),
+            (64,),
+            (
+                np.int32(pairs.size), batch.codes, batch.offsets, batch.lengths, rr.start, rr.count, cap, rr.regs,
+                pes_gpu, pair_batch_gpu, index.pac, np.int64(index.l_pac), ctg_off, ctg_len,
+                np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe, np.float32(opt.mask_level_redun),
+                cp.empty(n_warps * per_warp, cp.uint8), np.int64(per_warp), np.int32(ref_cap), err, pairs,
+            ),
+        )  # fmt: skip
+    if int(err[0]):
+        raise RuntimeError(f"mate rescue ran out of scratch room (code {int(err[0])})")
+
+
 def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOptions | None = None) -> Jobs:
     """mem_sam_pe for every pair of a group: the jobs of each read, its mate-info job last."""
     import cupy as cp
@@ -122,63 +253,23 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     opt = opt or MemOptions()
     n_reads = len(batch)
     n_pairs = n_reads // 2
+    rr0 = rr
     rr, cap = _regrow(rr, opt)
     max_len = _kernels.len_bucket(int(batch.lengths.max()) if n_reads else 1)
-    # widest window of mate rescue: high - low of an orientation, plus the mate
-    ok = pes["failed"] == 0
-    span = int((pes["high"][ok] - pes["low"][ok]).max()) if ok.any() else 0
-    ref_cap = (span + max_len + 64 + 15) // 16 * 16
-    pair_cap = int((cap.reshape(-1, 2).sum(axis=1)).max()) if n_pairs else 0
-    seqbuf = (max_len + 16 + 15) // 16 * 16
-    per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * pair_cap + 64
-    per_warp = (per_warp + 15) // 16 * 16
-    n_warps = max(2, min(MAX_WARPS, n_pairs + n_pairs % 2))
-    wscratch = cp.empty(n_warps * per_warp, cp.uint8)
     jroom = cp.zeros(n_reads + 1, cp.int64)
     cp.cumsum(cap.astype(cp.int64) + 3, out=jroom[1:])
     jobs = cp.zeros(int(jroom[-1]), dtype=JOB_DTYPE)
     n_jobs = cp.zeros(n_reads, cp.int32)
     n_rec = cp.zeros(n_reads, cp.int32)
-    err = cp.zeros(1, cp.int32)
     ioo, foo, coef_fac = _out_opt(opt)
     ipe = cp.asarray([opt.pen_unpaired, opt.max_matesw, opt.max_chain_gap, 0], dtype=cp.int32)
     ctg_off = cp.asarray([c.offset for c in index.contigs], dtype=cp.int64)
+    ctg_len = cp.asarray([c.length for c in index.contigs], dtype=cp.int64)
     mat, iopt = cp.asarray(score_matrix(opt.a, opt.b)), _iopt(opt)
     pes_gpu, pair_batch_gpu = cp.asarray(pes), cp.asarray(pair_batch)
-    if n_pairs:  # mate rescue: one warp per pair
-        _kernels.kernel("pe_rescue", max_len)(
-            (n_warps // 2,),
-            (64,),
-            (
-                np.int32(n_pairs),
-                batch.codes,
-                batch.offsets,
-                batch.lengths,
-                rr.start,
-                rr.count,
-                cap,
-                rr.regs,
-                pes_gpu,
-                pair_batch_gpu,
-                index.pac,
-                np.int64(index.l_pac),
-                ctg_off,
-                cp.asarray([c.length for c in index.contigs], dtype=cp.int64),
-                np.int32(len(index.contigs)),
-                mat,
-                iopt,
-                ioo,
-                foo,
-                coef_fac,
-                ipe,
-                np.float32(opt.mask_level_redun),
-                wscratch,
-                np.int64(per_warp),
-                np.int32(ref_cap),
-                err,
-            ),
-        )
-    del wscratch
+    if n_pairs:
+        consts = (mat, iopt, ioo, foo, coef_fac, ipe, ctg_off, ctg_len)
+        _rescue(index, batch, rr0, rr, cap, pes_gpu, pair_batch_gpu, pes, opt, consts)
     # the rest, one thread per pair: scratch for mark primary, XA counts, mem_pair's list
     n_pair_regs = rr.count.reshape(-1, 2).sum(axis=1).astype(cp.int64)
     pair_bytes = (4 * (2 * n_pair_regs + 4) + 16 * n_pair_regs + 15) // 16 * 16
@@ -213,6 +304,4 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
                 n_rec,
             ),
         )
-    if int(err[0]):
-        raise RuntimeError(f"mate rescue ran out of scratch room (code {int(err[0])})")
     return _compact(jobs, jroom[:-1], n_jobs, n_rec)
