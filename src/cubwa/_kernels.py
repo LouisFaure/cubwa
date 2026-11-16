@@ -1717,6 +1717,8 @@ __device__ __forceinline__ bool ars_hash_lt(const Reg& x, const Reg& y) {  // me
            (x.score == y.score && (x.is_alt < y.is_alt || (x.is_alt == y.is_alt && x.hash < y.hash)));
 }
 
+__device__ void mark_primary_tail(const Opt& o, float mask_level, int n, int n_pri, Reg* a, int* z);
+
 // mem_mark_primary_se; z: room for n ints. presorted: presort_primary has done the first loop and the sort.
 __device__ int mark_primary_se(const Opt& o, float mask_level, int n, Reg* a, long long id, int* z,
                                bool presorted = false) {
@@ -1738,6 +1740,13 @@ __device__ int mark_primary_se(const Opt& o, float mask_level, int n, Reg* a, lo
         p->secondary_all = i;
         if (!p->is_alt && p->secondary >= 0 && a[p->secondary].is_alt) p->alt_sc = a[p->secondary].score;
     }
+    mark_primary_tail(o, mask_level, n, n_pri, a, z);
+    return n_pri;
+}
+
+// The end of mem_mark_primary_se, from the ALT hits on
+__device__ void mark_primary_tail(const Opt& o, float mask_level, int n, int n_pri, Reg* a, int* z) {
+    int zn;
     if (n_pri >= 0 && n_pri < n) {
         if (n_pri > 0)
             ks_introsort(n, a, [](const Reg& x, const Reg& y) {  // mem_ars_hash2
@@ -1758,46 +1767,122 @@ __device__ int mark_primary_se(const Opt& o, float mask_level, int n, Reg* a, lo
     } else {
         for (int i = 0; i < n; ++i) a[i].secondary_all = a[i].secondary;
     }
+}
+
+// mark_primary_se after presort_primary, by a warp: the scan of the primaries so far (their query spans in zq)
+// tests 32 at a time, the per-hit steps run on all lanes. z: room for n ints, zq for n int2.
+__device__ int mark_primary_se_warp(const Opt& o, float mask_level, int n, Reg* a, int* z, int2* zq) {
+    int lane = threadIdx.x & 31;
+    if (n == 0) return 0;
+    int n_pri = 0;
+    for (int i = lane; i < n; i += 32) n_pri += !a[i].is_alt;
+    n_pri = __reduce_add_sync(0xffffffffu, n_pri);
+    int tmp = o.a + o.mat[1] * -1;  // mem_mark_primary_se_core
+    tmp = o.o_del + o.e_del > tmp ? o.o_del + o.e_del : tmp;
+    tmp = o.o_ins + o.e_ins > tmp ? o.o_ins + o.e_ins : tmp;
+    // primary k < 32 in lane k's registers (span and index), the others in zq and z
+    int nz = 1, rqb = lane == 0 ? a[0].qb : 0, rqe = lane == 0 ? a[0].qe : 0, rj = 0;
+    int sqb = 0, sqe = 0;  // the spans of hits i0 + lane, loaded 32 at a time
+    for (int i = 1; i < n; ++i) {
+        if ((i - 1) % 32 == 0) {
+            int h = i + lane;
+            sqb = h < n ? a[h].qb : 0; sqe = h < n ? a[h].qe : 0;
+        }
+        int qb = __shfl_sync(0xffffffffu, sqb, (i - 1) % 32), qe = __shfl_sync(0xffffffffu, sqe, (i - 1) % 32);
+        int found = -1;
+        for (int k0 = 0; k0 < nz; k0 += 32) {
+            int k = k0 + lane, j = 0;
+            bool hit = false;
+            if (k < nz) {
+                int pqb = rqb, pqe = rqe;
+                j = rj;
+                if (k0) { int2 q = zq[k]; pqb = q.x; pqe = q.y; j = z[k]; }
+                int b_max = pqb > qb ? pqb : qb, e_min = pqe < qe ? pqe : qe;
+                if (e_min > b_max) {
+                    int li = qe - qb, lj = pqe - pqb, min_l = li < lj ? li : lj;
+                    hit = (float)(e_min - b_max) >= (float)min_l * mask_level;
+                }
+            }
+            unsigned m = __ballot_sync(0xffffffffu, hit);
+            if (m) { found = __shfl_sync(0xffffffffu, j, __ffs(m) - 1); break; }
+        }
+        if (found >= 0) {
+            if (lane == 0) a[i].secondary = found;
+        } else {
+            if (nz < 32) {
+                if (lane == nz) { rqb = qb; rqe = qe; rj = i; }
+            } else if (lane == 0) {
+                z[nz] = i; zq[nz] = make_int2(qb, qe);
+            }
+            ++nz;
+        }
+        __syncwarp();
+    }
+    // then sub and sub_n of each primary: the hits are by score down, so the first hit to set sub has the largest
+    // score of those that would (scores are positive)
+    for (int i = 1 + lane; i < n; i += 32) {
+        int j = a[i].secondary;  // presort_primary set it to -1
+        if (j >= 0) {
+            int sc = a[i].score;
+            atomicMax(&a[j].sub, sc);
+            if (a[j].score - sc <= tmp && (a[j].is_alt || !a[i].is_alt)) atomicAdd(&a[j].sub_n, 1);
+        }
+    }
+    __syncwarp();
+    for (int i = lane; i < n; i += 32) {
+        Reg* p = &a[i];
+        p->secondary_all = i;
+        if (!p->is_alt && p->secondary >= 0 && a[p->secondary].is_alt) p->alt_sc = a[p->secondary].score;
+    }
+    __syncwarp();
+    if (n_pri < n) {  // ALT hits: as bwa, by lane 0
+        if (lane == 0) mark_primary_tail(o, mask_level, n, n_pri, a, z);
+    } else {
+        for (int i = lane; i < n; i += 32) a[i].secondary_all = a[i].secondary;
+    }
+    __syncwarp();
     return n_pri;
 }
 
+__device__ bool warp_bitonic_sort(unsigned long long* key, unsigned short* val, int n);
+
 // The start of mem_mark_primary_se for the listed reads, one warp per read: the fields it resets, the hashes, and
-// the sort by mem_ars_hash. The keys hold a hash, so they are distinct but by chance: the sort is by rank (any sort
-// gives the order of bwa's), through tmp (from tstart[w]); a read with two equal keys keeps its order and
-// sorted[r] = 0 (mark_primary_se then sorts it as bwa does). Read r has id id0 + r.
+// the sort by mem_ars_hash. The sort runs on 64-bit keys: score down, ALT, then the top 47 bits of the hash, which
+// order as mem_ars_hash when they differ (any sort then gives bwa's order). A read with two equal keys keeps its
+// order and sorted[r] = 0 (mark_primary_se then sorts it as bwa does). Scratch from tstart[w]: tmp (regions),
+// keys and idx. Read r has id id0 + r.
 extern "C" __global__ void presort_primary(int m, const int* reads, long long id0, const long long* rstart,
                                            const int* n_reg, Reg* regs, const long long* tstart, Reg* tmp,
-                                           unsigned char* sorted) {
+                                           unsigned long long* keys, unsigned short* idx, unsigned char* sorted) {
     long long w = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (w >= m) return;  // whole warps
     int r = reads[w], n = n_reg[r];
     Reg* a = regs + rstart[r];
     Reg* b = tmp + tstart[w];
+    unsigned long long* key = keys + tstart[w];
+    unsigned short* ix = idx + tstart[w];
     long long id = id0 + r;
+    bool ok = n <= 65535;
     for (int i = lane; i < n; i += 32) {
-        a[i].sub = a[i].alt_sc = 0; a[i].secondary = a[i].secondary_all = -1;
-        a[i].hash = hash_64((unsigned long long)(id + i));
+        Reg& x = a[i];
+        x.sub = x.alt_sc = 0; x.secondary = x.secondary_all = -1;
+        unsigned long long h = hash_64((unsigned long long)(id + i));
+        x.hash = h;
+        ok &= x.score >= 0 && x.score < 0x10000 && (x.is_alt == 0 || x.is_alt == 1);
+        key[i] = (unsigned long long)(0xffff - x.score) << 48 | (unsigned long long)x.is_alt << 47 | h >> 17;
+        ix[i] = (unsigned short)i;
     }
+    ok = __all_sync(0xffffffffu, ok);
     __syncwarp();
-    bool tie = false;
-    for (int i = lane; i < n; i += 32) {
-        int sc = a[i].score, alt = a[i].is_alt;
-        unsigned long long h = a[i].hash;
-        int rank = 0, eq = 0;
-        for (int j = 0; j < n; ++j) {
-            int sj = a[j].score, aj = a[j].is_alt;
-            unsigned long long hj = a[j].hash;
-            rank += sj > sc || (sj == sc && (aj < alt || (aj == alt && hj < h)));
-            eq += sj == sc && aj == alt && hj == h;
-        }
-        tie |= eq > 1;
-        if (eq == 1) b[rank] = a[i];
-    }
-    tie = __any_sync(0xffffffffu, tie);
-    __syncwarp();
+    bool tie = !ok || !warp_bitonic_sort(key, ix, n);
     if (!tie) {
-        const int W = sizeof(Reg) / 4;  // copy back, a word per lane
+        const int W = sizeof(Reg) / 4;  // gather in order, then copy back, a word per lane
+        for (long long x = lane; x < (long long)n * W; x += 32) {
+            int t = (int)(x / W);
+            ((int*)b)[x] = ((const int*)(a + ix[t]))[x - (long long)t * W];
+        }
+        __syncwarp();
         for (long long x = lane; x < (long long)n * W; x += 32) ((int*)a)[x] = ((const int*)b)[x];
     }
     if (lane == 0) sorted[r] = tie ? 0 : 1;
@@ -3051,7 +3136,7 @@ __device__ __forceinline__ Top2 top2_shfl(const Top2& t, int d) {
 
 // mem_pair_dev for a warp (all lanes return the same). Every (hit, orientation) scan of bwa's loop is independent
 // given the sorted list, and only the top two candidates (distinct keys) and counts are kept, so the lanes split
-// the hits. v is built in order through ranks (keys are distinct); rk: room for n_pri[0] + n_pri[1] ints.
+// the hits. The keys of v hold the hit index, so they are distinct and any sort gives bwa's order. rk: unused.
 __device__ int mem_pair_warp(const PeCtx& c, const Pes* pes, Reg* const* a, long long id, int* sub, int* n_sub,
                              int* z, const int* n_pri, Pair64* v, int* rk) {
     int lane = threadIdx.x & 31;
@@ -3070,15 +3155,22 @@ __device__ int mem_pair_warp(const PeCtx& c, const Pes* pes, Reg* const* a, long
     __syncwarp();
     for (int e = lane; e < nv; e += 32) v[e] = make(e);
     __syncwarp();
-    for (int e = lane; e < nv; e += 32) {
-        Pair64 k = v[e];
-        int r = 0;
-        for (int f = 0; f < nv; ++f) r += p64_lt(v[f], k);
-        rk[e] = r;
+    {  // sorted by p64_lt with a bitonic network (ascending comparators only; past nv counts as the largest)
+        int N = 1;
+        while (N < nv) N <<= 1;
+        for (int k = 2; k <= N; k <<= 1)
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                bool mirror = j == k >> 1;
+                for (int cc = lane; cc < N >> 1; cc += 32) {
+                    int i0 = ((cc & ~(j - 1)) << 1) | (cc & (j - 1)), i1 = mirror ? i0 ^ (k - 1) : i0 + j;
+                    if (i1 < nv) {
+                        Pair64 x0 = v[i0], x1 = v[i1];
+                        if (p64_lt(x1, x0)) { v[i0] = x1; v[i1] = x0; }
+                    }
+                }
+                __syncwarp();
+            }
     }
-    __syncwarp();
-    for (int e = lane; e < nv; e += 32) v[rk[e]] = make(e);
-    __syncwarp();
     int tmp = c.o.a + (-c.o.mat[1]);
     tmp = tmp > c.o.o_del + c.o.e_del ? tmp : c.o.o_del + c.o.e_del;
     tmp = tmp > c.o.o_ins + c.o.e_ins ? tmp : c.o.o_ins + c.o.e_ins;
@@ -4311,8 +4403,12 @@ __device__ void pe_pair_one(long long p, int n_pairs, long long first_pair, cons
     int* z = (int*)(scratch + sstart[p]);
     Pair64* v = (Pair64*)(z + 2 * (na[0] + na[1]) + 4);
     int n_pri[2];
-    n_pri[0] = mark_primary_se(c.o, c.oo.mask_level, na[0], a[0], id << 1 | 0, z, sorted[rd[0]]);
-    n_pri[1] = mark_primary_se(c.o, c.oo.mask_level, na[1], a[1], id << 1 | 1, z, sorted[rd[1]]);
+    int lane = WARP ? threadIdx.x & 31 : 0;
+    for (int i = 0; i < 2; ++i) {  // the warp version uses v (free until mem_pair) for the primaries' spans
+        n_pri[i] = WARP && sorted[rd[i]] ? mark_primary_se_warp(c.o, c.oo.mask_level, na[i], a[i], z, (int2*)v)
+                                         : mark_primary_se(c.o, c.oo.mask_level, na[i], a[i], id << 1 | i, z,
+                                                           sorted[rd[i]]);
+    }
     {
         Job* jb[2] = {jobs + jroom[rd[0]], jobs + jroom[rd[1]]};
         int nj[2] = {0, 0}, nr[2] = {0, 0};
@@ -4322,10 +4418,17 @@ __device__ void pe_pair_one(long long p, int n_pairs, long long first_pair, cons
                       : mem_pair_dev(c, pes, a, id, &subo, &n_sub, zz, n_pri, v)) > 0) {
             int is_multi[2];
             for (int i = 0; i < 2; ++i) {
-                int j;
-                for (j = 1; j < n_pri[i]; ++j)
-                    if (a[i][j].secondary < 0 && a[i][j].score >= c.oo.T) break;
-                is_multi[i] = j < n_pri[i] ? 1 : 0;
+                if (WARP) {  // another primary hit above T
+                    bool any = false;
+                    for (int j = 1 + lane; j < n_pri[i] && !any; j += 32)
+                        any = a[i][j].secondary < 0 && a[i][j].score >= c.oo.T;
+                    is_multi[i] = __any_sync(0xffffffffu, any);
+                } else {
+                    int j;
+                    for (j = 1; j < n_pri[i]; ++j)
+                        if (a[i][j].secondary < 0 && a[i][j].score >= c.oo.T) break;
+                    is_multi[i] = j < n_pri[i] ? 1 : 0;
+                }
             }
             if (!is_multi[0] && !is_multi[1]) paired = 1;
         }
@@ -4359,9 +4462,12 @@ __device__ void pe_pair_one(long long p, int n_pairs, long long first_pair, cons
             for (int i = 0; i < 2; ++i) {
                 int k = a[i][zz[i]].secondary_all;
                 if (k >= 0 && k < n_pri[i]) {
-                    for (int j = 0; j < na[i]; ++j)
+                    if (WARP) __syncwarp();
+                    for (int j = lane; j < na[i]; j += WARP ? 32 : 1)  // each j tests and sets its own field
                         if (a[i][j].secondary_all == k || j == k) a[i][j].secondary_all = zz[i];
-                    a[i][zz[i]].secondary_all = -1;
+                    if (WARP) __syncwarp();
+                    if (lane == 0) a[i][zz[i]].secondary_all = -1;
+                    if (WARP) __syncwarp();
                 }
             }
             for (int i = 0; i < 2; ++i) {
@@ -4373,20 +4479,51 @@ __device__ void pe_pair_one(long long p, int n_pairs, long long first_pair, cons
                 int hsub = ph->sub > ph->csub ? ph->sub : ph->csub;
                 job_from(jb[i][nj[i]++], *ph, (int)rd[i], 0, 0, fl, q_se[i], hsub);
                 nr[i] = 1;
-                for (int k = 0; k < na[i]; ++k) rec_of[k] = -1;
-                rec_of[zz[i]] = 0;
+                if (WARP) __syncwarp();
+                for (int k = lane; k < na[i]; k += WARP ? 32 : 1) rec_of[k] = -1;
+                if (WARP) __syncwarp();
+                if (lane == 0) rec_of[zz[i]] = 0;
                 if (n_pri[i] < na[i]) {
                     const Reg* pg = &a[i][n_pri[i]];
                     if (!(pg->score < c.oo.T || pg->secondary >= 0 || !pg->is_alt)) {
                         int mg = pg->secondary < 0 ? approx_mapq_se(c.o, c.oo, *pg) : 0;
                         job_from(jb[i][nj[i]++], *pg, (int)rd[i], 0, 1, 0x800 | (0x40 << i) | extra_flag, mg,
                                  pg->sub > pg->csub ? pg->sub : pg->csub);
-                        rec_of[n_pri[i]] = 1;
+                        if (WARP) __syncwarp();
+                        if (lane == 0) rec_of[n_pri[i]] = 1;
                         nr[i] = 2;
                     }
                 }
                 // mem_gen_alt for the records
-                if (!(c.oo.flag & MEM_F_ALL)) {
+                if (!(c.oo.flag & MEM_F_ALL) && WARP) {  // counts by atomics, XA entries in order by ballots
+                    int tot = 0;
+                    for (int k = lane; k < na[i]; k += 32) cnt[k] = 0;
+                    __syncwarp();
+                    for (int k = lane; k < na[i]; k += 32) {
+                        int rr = get_pri_idx(c.oo.XA_drop_ratio, a[i], k);
+                        if (rr >= 0) {
+                            atomicAdd(&cnt[rr], 1);
+                            ++tot;
+                            if (a[i][k].is_alt) atomicOr(&cnt[rr], 1 << 30);
+                        }
+                    }
+                    tot = __reduce_add_sync(0xffffffffu, tot);
+                    __syncwarp();
+                    for (int k0 = 0; tot && k0 < na[i]; k0 += 32) {
+                        int k = k0 + lane, rr = k < na[i] ? get_pri_idx(c.oo.XA_drop_ratio, a[i], k) : -1;
+                        bool keep = rr >= 0 && rec_of[rr] >= 0;
+                        if (keep) {
+                            int cn = cnt[rr] & ((1 << 30) - 1), has_alt = cnt[rr] >> 30;
+                            keep = !(cn > c.oo.max_XA_hits_alt || (!has_alt && cn > c.oo.max_XA_hits));
+                        }
+                        unsigned bal = __ballot_sync(0xffffffffu, keep);
+                        if (keep)
+                            job_from(jb[i][nj[i] + __popc(bal & ((1u << lane) - 1))], a[i][k], (int)rd[i], 1,
+                                     rec_of[rr], 0, 0, a[i][k].sub > a[i][k].csub ? a[i][k].sub : a[i][k].csub);
+                        nj[i] += __popc(bal);
+                    }
+                    __syncwarp();
+                } else if (!(c.oo.flag & MEM_F_ALL)) {
                     int tot = 0;
                     for (int k = 0; k < na[i]; ++k) cnt[k] = 0;
                     for (int k = 0; k < na[i]; ++k) {

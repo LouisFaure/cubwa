@@ -28,7 +28,7 @@ RESCUE_BUCKETS = (64, 256, 1024, 3584)
 RESCUE_BYTES = 8 * 3 + 4 + 2 * 3 + 2 * 2 + 1
 FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
 PRESORT_MIN, PRESORT_MAX = 64, 8192  # lists whose mark_primary sort runs one warp per read
-PAIR_WARP_MIN = 128  # pairs with this many hits run pe_pair one warp each
+PAIR_WARP_MIN = 8  # pairs with this many hits run pe_pair one warp each
 MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
 
 
@@ -323,20 +323,24 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     scratch = cp.empty(max(int(sstart[-1]), 16), cp.uint8)
     # the sort of mark_primary for the long lists, one warp per read
     sorted_ = cp.zeros(n_reads, cp.uint8)
-    long = cp.flatnonzero((rr.count >= PRESORT_MIN) & (rr.count <= PRESORT_MAX)).astype(cp.int32)
+    # (and all the reads of the pairs pe_pair_warp takes: its mark_primary needs the sort done)
+    warp_pair = cp.repeat(n_pair_regs >= PAIR_WARP_MIN, 2)
+    long = (rr.count >= PRESORT_MIN) | (warp_pair & (rr.count >= 2))
+    long = cp.flatnonzero(long & (rr.count <= PRESORT_MAX)).astype(cp.int32)
     if long.size:
         tstart = cp.zeros(int(long.size) + 1, cp.int64)
         cp.cumsum(rr.count[long], out=tstart[1:])
-        tmp = cp.empty(int(tstart[-1]), dtype=REG_DTYPE)
+        total = int(tstart[-1])
+        tmp, keys, idx = cp.empty(total, dtype=REG_DTYPE), cp.empty(total, cp.uint64), cp.empty(total, cp.uint16)
         _kernels.kernel("presort_primary", max_len)(
             ((int(long.size) + 3) // 4,),
             (128,),
             (
                 np.int32(long.size), long, np.int64(batch.first_id // 2 * 2), rr.start, rr.count, rr.regs,
-                tstart, tmp, sorted_,
+                tstart, tmp, keys, idx, sorted_,
             ),
         )  # fmt: skip
-        del tmp, tstart
+        del tmp, keys, idx, tstart
     if n_pairs:
         args = (
             np.int64(batch.first_id // 2), rr.start, rr.count, rr.regs, pes_gpu, pair_batch_gpu, np.int64(index.l_pac),
