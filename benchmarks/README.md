@@ -35,9 +35,11 @@ whole process tree; GPU memory the peak device memory in use.
 | `wgs5M` | cubwa (9ae366a) | 31.8 s | 1.5 GiB | 20.9 GiB | 100% of 10,000,006 records |
 | `atac5M` | cubwa (7d5eaa3) | 16.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
 | `wgs5M` | cubwa (7d5eaa3) | 29.4 s | 1.5 GiB | 21.9 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (8448689) | 9.95 s | 1.9 GiB | 21.0 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (8448689) | 21.6 s | 1.9 GiB | 18.5 GiB | 100% of 10,000,006 records |
 
-cubwa (7d5eaa3) is 3.2x faster than Parabricks on `atac5M` and 1.8x on
-`wgs5M`, with less GPU and far less host memory. Wall times include loading
+cubwa (8448689) is 5.3x faster than Parabricks on `atac5M` and 2.4x on
+`wgs5M`, with half its GPU memory and far less host memory. Wall times include loading
 the index (0.7 s, from the page cache) and assume the kernels are already
 compiled: a first run builds them, about 10 s per read-length bucket.
 
@@ -70,6 +72,33 @@ the striped Smith-Waterman emulation drops redundant saturations. Per group
 (2M ATAC reads / 667k WGS reads) this step went from 1.89 to 0.87 s and from
 0.375 to 0.25 s. The rescue Smith-Waterman is now most of what remains (0.30
 and 0.19 s), three quarters of it in the lazy-F loop that exactness requires.
+
+From 7d5eaa3 to 8448689:
+- Host work overlaps the GPU. Each FASTQ file is inflated by a process of
+  its own into page-locked shared memory, starting while the index loads; a
+  thread inflating in the main process lost the GIL to the kernel launches,
+  and the GPU waited for reads about 0.9 s per 1M WGS pairs. The BAM is
+  compressed on a stream of its own by a writer thread while the next group
+  aligns, with a warp per block for the CRC32 and page-locked copies to the
+  host.
+- Dedup after extension runs a warp per read past 4 regions (ATAC 0.44 to
+  0.055 s per group).
+- The SA walk keeps each BWT block in registers, and the chain B-tree keeps
+  key positions in its nodes (chaining per WGS group 0.171 to 0.105 s).
+- Mate rescue: `ks_introsort`, and the comb sort it turns to on sorted input,
+  run on the warp to the same arrangement (`tests/test_sort.py`), so lists
+  with tied ends no longer re-sort on one lane after every hit. Long lists
+  use bitonic sorts, the incremental dedup and the list upkeep take fewer
+  passes, and `sw_u8_jobs` runs 32 threads per block under 168 registers.
+- Pairing: `mark_primary`, the records and `mem_pair`'s sort run across the
+  warp, and pairs with 8+ hits take a warp each.
+- Extension: rows past 32 columns run a version compiled for their columns
+  per lane (WGS 0.315 to 0.273 s per group).
+- The memory pool releases its free blocks before pe_jobs, the peak, once per
+  group.
+
+Per group, pe_jobs went from 0.87 to 0.55 s on ATAC and from 0.25 to 0.20 s on
+WGS.
 
 \*Other jobs shared the CPUs during this run.
 
