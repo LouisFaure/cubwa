@@ -3,7 +3,9 @@
 bwa's mate rescue aligns the mate to a window of the reference with
 ``ksw_align2``. Its result depends on the SSE layout: E is opened from H
 before the lazy-F loop corrects it, so only gaps within a lane's segments
-count. Each thread replays the 16 byte lanes of ``ksw_u8`` exactly.
+count. Each thread replays the 16 byte lanes of ``ksw_u8`` exactly. The
+lazy-F loop runs in closed form (a scan over the lanes, then one pass), to
+the same H.
 
 The H and E rows are kept as bytes, four lanes per register. Arithmetic runs
 on half-precision pairs (``f16x2``, native on sm_80): a value x of 0 to 255
@@ -72,6 +74,8 @@ __device__ Pass ksw_u8_pass(int qlen, const unsigned char* ms, int l_ms, int is_
                             unsigned* bent) {
     const unsigned NEI = hc[0], NOEI = hc[1], NED = hc[2], NOED = hc[3];
     int slen = (qlen + 15) >> 4;
+    unsigned DSEG = 0;  // - slen e_ins, a half pair
+    for (int k = 0; k < slen; ++k) DSEG = hadd(DSEG, NEI);
     unsigned QS[NSEG][4], H[NSEG][4], E[NSEG][4];
 #pragma unroll
     for (int j = 0; j < NSEG; ++j)
@@ -147,30 +151,41 @@ __device__ Pass ksw_u8_pass(int qlen, const unsigned char* ms, int l_ms, int is_
                 }
             }
         }
-        // the lazy-F loop, stopped when no lane has f > h (allzero_16(subs(f, h))). f is not saturated at 0: a
-        // value below it acts as 0 in every max and test (h and h - gapo saturated are never below 0)
-        for (int kk = 0; kk < 16; ++kk) {
+        // the lazy-F loop in closed form. That loop only lowers f (by e_ins a segment) and raises H to it, and stops
+        // where no f can raise H any more, so H(j, L) ends as max(H, Fin(L) - j e_ins), where Fin(L), the f entering
+        // lane L, is max(fout(L - 1), Fin(L - 1) - slen e_ins), fout being f after the main loop: a scan over the 16
+        // lanes, by doubling. f is not saturated at 0 (a value below acts as 0, as in the loop)
+        {
+            unsigned fi[8], t[8];
+            fi[0] = prmt(H1024, f[0], 0x5432);  // shifted by one lane, lane 0 zero
 #pragma unroll
-            for (int m = 7; m > 0; --m) f[m] = prmt(f[m - 1], f[m], 0x5432);
-            f[0] = prmt(H1024, f[0], 0x5432);
-            bool done = false;
+            for (int m = 1; m < 8; ++m) fi[m] = prmt(f[m - 1], f[m], 0x5432);
+            unsigned D = DSEG;  // - slen e_ins, then doubled
+            t[0] = prmt(H1024, fi[0], 0x5432);
+#pragma unroll
+            for (int m = 1; m < 8; ++m) t[m] = prmt(fi[m - 1], fi[m], 0x5432);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) fi[m] = hmax(fi[m], hadd(t[m], D));
+#pragma unroll
+            for (int sh = 1; sh < 8; sh <<= 1) {  // shifts of 2, 4 and 8 lanes: whole half pairs
+                D = hadd(D, D);
+#pragma unroll
+                for (int m = 0; m < 8; ++m) t[m] = m >= sh ? fi[m - sh] : H1024;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) fi[m] = hmax(fi[m], hadd(t[m], D));
+            }
 #pragma unroll
             for (int j = 0; j < NSEG; ++j) {
-                if (j < slen && !done) {
-                    unsigned gt = 0;
+                if (j < slen) {
 #pragma unroll
                     for (int w = 0; w < 4; ++w) {
-                        unsigned a0 = hmax(LO2(H[j][w]), f[2 * w]), a1 = hmax(HI2(H[j][w]), f[2 * w + 1]);
+                        unsigned a0 = hmax(LO2(H[j][w]), fi[2 * w]), a1 = hmax(HI2(H[j][w]), fi[2 * w + 1]);
                         H[j][w] = PACK(a0, a1);
-                        a0 = hmax(hadd(a0, NOEI), H1024); a1 = hmax(hadd(a1, NOEI), H1024);
-                        f[2 * w] = hadd(f[2 * w], NEI);
-                        f[2 * w + 1] = hadd(f[2 * w + 1], NEI);
-                        gt |= (hmax(f[2 * w], a0) ^ a0) | (hmax(f[2 * w + 1], a1) ^ a1);  // some f > h
+                        fi[2 * w] = hadd(fi[2 * w], NEI);
+                        fi[2 * w + 1] = hadd(fi[2 * w + 1], NEI);
                     }
-                    if (gt == 0) done = true;
                 }
             }
-            if (done) break;
         }
         unsigned v = hmax(hmax(hmax(mx[0], mx[1]), hmax(mx[2], mx[3])), hmax(hmax(mx[4], mx[5]), hmax(mx[6], mx[7])));
         int lo = v & 0xffff, hi = v >> 16;
@@ -258,8 +273,6 @@ def module(nseg: int, same_gap: bool = False):
     import cupy as cp
 
     extra = ("-DSAME_GAP",) if same_gap else ()
-    if nseg <= 10:  # 12 warps per SM instead of 8, for a few spills (see threads_for)
-        extra += ("-maxrregcount=168",)
     return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DNSEG={nseg}", *extra))
 
 
