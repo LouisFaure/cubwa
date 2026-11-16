@@ -29,12 +29,24 @@ whole process tree; GPU memory the peak device memory in use.
 | `wgs5M` | Parabricks 4.8.0 `fq2bam --align-only` | 51.6 s | 28.8 GiB | 37.5 GiB | 100% of 10,000,006 records, without `MQ` |
 | `atac5M` | cubwa (d61d888) | 113.8 s | 12.1 GiB | 43.8 GiB | 100% of 10,000,208 records |
 | `wgs5M` | cubwa (d61d888) | 124.5 s | 12.1 GiB | 34.0 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (46f6665) | 21.9 s | 1.5 GiB | 26.2 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (46f6665) | 37.8 s | 1.5 GiB | 22.1 GiB | 100% of 10,000,006 records |
 
-cubwa is not faster than Parabricks yet. On 500k WGS pairs, `nsys` puts
-mate rescue (`pe_rescue`, the Smith-Waterman of `ksw_align2`, about 2.4
-calls of ~94k cells per pair counting the start pass) at 60% of the GPU
-time, then seeding (12%), extension (9%) and the CIGAR global alignments
-(10%); host work (FASTQ inflate, syncs, BGZF) adds the rest of the wall time.
+cubwa (46f6665) is 2.4x faster than Parabricks on `atac5M` and 1.4x on
+`wgs5M`, with less GPU and far less host memory. Wall times include loading
+the index (0.7 s, from the page cache) and assume the kernels are already
+compiled: a first run builds them, about 10 s per read-length bucket.
+
+What changed since d61d888: mate rescue runs its Smith-Waterman as a batch of
+jobs, one thread each, and replays the rest of `mem_matesw` per pair (13.6 s
+to 1.7 s per 1M WGS pairs); the CIGAR global alignments run one warp per job
+(8x); repetitive reads are seeded one warp per read; the index is streamed to
+the GPU; buffers are sized from what each step needs and freed early (see
+`PERFORMANCE_REVIEW.md` for the memory analysis).
+
+On 1M WGS pairs the GPU time (5.9 s) splits into extension (26%), seeding
+(24%), the rescue Smith-Waterman (14%), pairing (6%), SA lookup (5%) and the
+rest below 4% each.
 
 \*Other jobs shared the CPUs during this run.
 
