@@ -22,9 +22,24 @@ REG_DTYPE = np.dtype(
     [("rb", "<i8"), ("re", "<i8")]
     + [
         (f, "<i4")
-        for f in (
-            "qb qe rid score truesc sub alt_sc csub sub_n w seedcov secondary secondary_all seedlen0 n_comp is_alt"
-        ).split()
+        for f in [
+            "qb",
+            "qe",
+            "rid",
+            "score",
+            "truesc",
+            "sub",
+            "alt_sc",
+            "csub",
+            "sub_n",
+            "w",
+            "seedcov",
+            "secondary",
+            "secondary_all",
+            "seedlen0",
+            "n_comp",
+            "is_alt",
+        ]
     ]
     + [("frac_rep", "<f4"), ("pad", "<i4"), ("hash", "<u8")],
     align=True,

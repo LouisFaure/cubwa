@@ -15,6 +15,8 @@
 //          read, region, rb, re, qb, qe, rid, score, truesc, w, seedcov, seedlen0, frac_rep (hex float)
 //   reg    the regions of mem_align1_core (after mem_sort_dedup_patch and ALT marking): as aln, then
 //          sub, csub, n_comp, is_alt
+//   pri    as reg, after mem_mark_primary_se (single-end ids): then sub_n, secondary, secondary_all, and
+//          mem_approx_mapq_se
 
 #include <time.h>
 #include <zlib.h>
@@ -80,6 +82,7 @@ static void stage_chain(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs
 
 static void stage_aln(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, int n, long long offset, int reg)
 {
+	int pri = reg == 2;
 	for (int r = 0; r < n; ++r) {
 		uint8_t *s = (uint8_t *)seqs[r].seq;
 		int l = seqs[r].l_seq;
@@ -100,6 +103,7 @@ static void stage_aln(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, 
 			regs.n = mem_sort_dedup_patch(opt, idx->bns, idx->pac, s, regs.n, regs.a);
 			for (size_t i = 0; i < regs.n; ++i)
 				if (regs.a[i].rid >= 0 && idx->bns->anns[regs.a[i].rid].is_alt) regs.a[i].is_alt = 1;
+			if (pri) mem_mark_primary_se(opt, regs.n, regs.a, offset + r);
 		}
 		t_stage += now() - t;
 		for (size_t i = 0; i < regs.n; ++i) {
@@ -107,6 +111,7 @@ static void stage_aln(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, 
 			printf("%lld\t%zu\t%lld\t%lld\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%a", offset + r, i, (long long)p->rb,
 			       (long long)p->re, p->qb, p->qe, p->rid, p->score, p->truesc, p->w, p->seedcov, p->seedlen0, p->frac_rep);
 			if (reg) printf("\t%d\t%d\t%d\t%d", p->sub, p->csub, p->n_comp, p->is_alt);
+			if (pri) printf("\t%d\t%d\t%d\t%d", p->sub_n, p->secondary, p->secondary_all, mem_approx_mapq_se(opt, p));
 			putchar('\n');
 		}
 		free(regs.a);
@@ -116,7 +121,7 @@ static void stage_aln(const mem_opt_t *opt, const bwaidx_t *idx, bseq1_t *seqs, 
 int main(int argc, char *argv[])
 {
 	if (argc < 4) {
-		fprintf(stderr, "Usage: stages <intv|chain|flt|aln|reg> <index prefix> <reads.fq[.gz]>\n");
+		fprintf(stderr, "Usage: stages <intv|chain|flt|aln|reg|pri> <index prefix> <reads.fq[.gz]>\n");
 		return 1;
 	}
 	mem_opt_t *opt = mem_opt_init();
@@ -133,6 +138,7 @@ int main(int argc, char *argv[])
 		else if (strcmp(argv[1], "flt") == 0) stage_chain(opt, idx, seqs, n, offset, 1);
 		else if (strcmp(argv[1], "aln") == 0) stage_aln(opt, idx, seqs, n, offset, 0);
 		else if (strcmp(argv[1], "reg") == 0) stage_aln(opt, idx, seqs, n, offset, 1);
+		else if (strcmp(argv[1], "pri") == 0) stage_aln(opt, idx, seqs, n, offset, 2);
 		else {
 			fprintf(stderr, "unknown stage %s\n", argv[1]);
 			return 1;

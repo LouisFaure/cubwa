@@ -19,12 +19,14 @@ classifiers = [
 ]
 dynamic = [ "version" ]
 dependencies = [
+  "cubam",
   "isal>=1.9.1",
   "numpy>=2",
 ]
 scripts.cubwa = "cubwa.cli:main"
 optional-dependencies.rapids-cu12 = [
   "cupy-cuda12x[ctk]>=14",
+  "nvidia-libnvcomp-cu12>=5.1,<6",  # cubam loads libnvcomp.so.5
 ]
 
 [dependency-groups]
@@ -44,6 +46,8 @@ version.fallback-version = "0.0.0"
 
 [tool.uv]
 default-groups = [ "dev", "test" ]
+# cubam writes the BGZF blocks of the BAM output (GPU Deflate through nvCOMP)
+sources.cubam = { path = "../cubam", editable = true }
 
 [tool.ruff]
 line-length = 120

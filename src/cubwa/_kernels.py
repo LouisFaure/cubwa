@@ -1261,6 +1261,658 @@ extern "C" __global__ void dedup_regions(int n_reads, const unsigned char* seqs,
         if (a[i].rid >= 0 && ctg_alt[a[i].rid]) a[i].is_alt = 1;
     n_reg[r] = n;
 }
+
+// ------------------------------------------------------------------ primary hits, records (single end)
+
+__device__ __forceinline__ unsigned long long hash_64(unsigned long long key) {
+    key += ~(key << 32);
+    key ^= (key >> 22);
+    key += ~(key << 13);
+    key ^= (key >> 8);
+    key += (key << 3);
+    key ^= (key >> 15);
+    key += ~(key << 27);
+    key ^= (key >> 31);
+    return key;
+}
+
+struct OutOpt {  // the options of the output steps
+    int T, max_XA_hits, max_XA_hits_alt, min_seed_len, mapQ_coef_len, flag;
+    float drop_ratio, XA_drop_ratio, mask_level;
+    double mapQ_coef_fac;
+};
+
+#define MEM_F_ALL 0x8
+#define MEM_F_SOFTCLIP 0x200
+#define MEM_F_KEEP_SUPP_MAPQ 0x1000
+#define MEM_F_NO_MULTI 0x10
+
+// mem_mark_primary_se_core; z holds n ints, *zn its size
+__device__ void mark_primary_core(const Opt& o, float mask_level, int n, Reg* a, int* z, int* zn) {
+    int tmp = o.a + o.mat[1] * -1;  // a + b
+    tmp = o.o_del + o.e_del > tmp ? o.o_del + o.e_del : tmp;
+    tmp = o.o_ins + o.e_ins > tmp ? o.o_ins + o.e_ins : tmp;
+    int nz = 0;
+    z[nz++] = 0;
+    for (int i = 1; i < n; ++i) {
+        int k;
+        for (k = 0; k < nz; ++k) {
+            int j = z[k];
+            int b_max = a[j].qb > a[i].qb ? a[j].qb : a[i].qb;
+            int e_min = a[j].qe < a[i].qe ? a[j].qe : a[i].qe;
+            if (e_min > b_max) {
+                int li = a[i].qe - a[i].qb, lj = a[j].qe - a[j].qb;
+                int min_l = li < lj ? li : lj;
+                if ((float)(e_min - b_max) >= (float)min_l * mask_level) {
+                    if (a[j].sub == 0) a[j].sub = a[i].score;
+                    if (a[j].score - a[i].score <= tmp && (a[j].is_alt || !a[i].is_alt)) ++a[j].sub_n;
+                    break;
+                }
+            }
+        }
+        if (k == nz) z[nz++] = i;
+        else a[i].secondary = z[k];
+    }
+    *zn = nz;
+}
+
+// mem_mark_primary_se; z: room for n ints
+__device__ int mark_primary_se(const Opt& o, float mask_level, int n, Reg* a, long long id, int* z) {
+    if (n == 0) return 0;
+    int n_pri = 0, zn;
+    for (int i = 0; i < n; ++i) {
+        a[i].sub = a[i].alt_sc = 0; a[i].secondary = a[i].secondary_all = -1;
+        a[i].hash = hash_64((unsigned long long)(id + i));
+        if (!a[i].is_alt) ++n_pri;
+    }
+    ks_introsort(n, a, [](const Reg& x, const Reg& y) {  // mem_ars_hash
+        return x.score > y.score ||
+               (x.score == y.score && (x.is_alt < y.is_alt || (x.is_alt == y.is_alt && x.hash < y.hash)));
+    });
+    mark_primary_core(o, mask_level, n, a, z, &zn);
+    for (int i = 0; i < n; ++i) {
+        Reg* p = &a[i];
+        p->secondary_all = i;
+        if (!p->is_alt && p->secondary >= 0 && a[p->secondary].is_alt) p->alt_sc = a[p->secondary].score;
+    }
+    if (n_pri >= 0 && n_pri < n) {
+        if (n_pri > 0)
+            ks_introsort(n, a, [](const Reg& x, const Reg& y) {  // mem_ars_hash2
+                return x.is_alt < y.is_alt ||
+                       (x.is_alt == y.is_alt && (x.score > y.score || (x.score == y.score && x.hash < y.hash)));
+            });
+        for (int i = 0; i < n; ++i) z[a[i].secondary_all] = i;
+        for (int i = 0; i < n; ++i) {
+            if (a[i].secondary >= 0) {
+                a[i].secondary_all = z[a[i].secondary];
+                if (a[i].is_alt) a[i].secondary = 0x7fffffff;
+            } else a[i].secondary_all = -1;
+        }
+        if (n_pri > 0) {
+            for (int i = 0; i < n_pri; ++i) { a[i].sub = 0; a[i].secondary = -1; }
+            mark_primary_core(o, mask_level, n_pri, a, z, &zn);
+        }
+    } else {
+        for (int i = 0; i < n; ++i) a[i].secondary_all = a[i].secondary;
+    }
+    return n_pri;
+}
+
+// mem_approx_mapq_se
+__device__ int approx_mapq_se(const Opt& o, const OutOpt& oo, const Reg& a) {
+    int sub = a.sub ? a.sub : oo.min_seed_len * o.a;
+    sub = a.csub > sub ? a.csub : sub;
+    if (sub >= a.score) return 0;
+    int l = a.qe - a.qb > a.re - a.rb ? a.qe - a.qb : (int)(a.re - a.rb);
+    double identity = 1. - (double)(l * o.a - a.score) / (o.a + (-o.mat[1])) / l;
+    int mapq;
+    if (a.score == 0) {
+        mapq = 0;
+    } else if (oo.mapQ_coef_len > 0) {
+        double tmp = l < oo.mapQ_coef_len ? 1. : oo.mapQ_coef_fac / log((double)l);
+        tmp *= identity * identity;
+        mapq = (int)(6.02 * (a.score - sub) / o.a * tmp * tmp + .499);
+    } else {
+        mapq = (int)(30.0 * (1. - (double)sub / a.score) * log((double)a.seedcov) + .499);
+        mapq = identity < 0.95 ? (int)(mapq * identity * identity + .499) : mapq;
+    }
+    if (a.sub_n > 0) mapq -= (int)(4.343 * log((double)(a.sub_n + 1)) + .499);
+    if (mapq > 60) mapq = 60;
+    if (mapq < 0) mapq = 0;
+    mapq = (int)(mapq * (1. - a.frac_rep) + .499);
+    return mapq;
+}
+
+// One call of mem_reg2aln: a record of a read (kind 0, or 2 when unmapped), or an entry of a record's XA tag
+// (kind 1, for record rec). The output of mem_reg2aln goes to the Aln columns.
+struct Job {
+    long long rb, re;
+    int qb, qe, rid, truesc, w, score, sub, alt_sc, is_alt, flag, mapq, read, kind, rec;
+};
+
+__device__ __forceinline__ int get_pri_idx(float XA_drop_ratio, const Reg* a, int i) {
+    int k = a[i].secondary_all;
+    if (k >= 0 && a[i].score >= a[k].score * (double)XA_drop_ratio) return k;
+    return -1;
+}
+
+__device__ void job_from(Job& j, const Reg& p, int read, int kind, int rec, int flag, int mapq, int sub) {
+    j.rb = p.rb; j.re = p.re; j.qb = p.qb; j.qe = p.qe; j.rid = p.rid; j.truesc = p.truesc; j.w = p.w;
+    j.score = p.score; j.sub = sub; j.alt_sc = p.alt_sc; j.is_alt = p.is_alt; j.flag = flag; j.mapq = mapq;
+    j.read = read; j.kind = kind; j.rec = rec;
+}
+
+// mem_reg2sam's choice of records and mem_gen_alt's XA entries for regions a[0, n) of a read (after mark
+// primary). Jobs go to jobs[0, ...): records first, then XA entries; returns their count, *n_rec the records.
+// rec_of and cnt: room for n ints each.
+__device__ int reg2sam_jobs(const Opt& o, const OutOpt& oo, const Reg* a, int n, int read, int extra_flag,
+                            Job* jobs, int* n_rec, int* rec_of, int* cnt) {
+    int nj = 0, l = 0, mapq0 = 0;
+    for (int k = 0; k < n; ++k) {
+        const Reg* p = &a[k];
+        rec_of[k] = -1;
+        if (p->score < oo.T) continue;
+        if (p->secondary >= 0 && (p->is_alt || !(oo.flag & MEM_F_ALL))) continue;
+        if (p->secondary >= 0 && p->secondary < 0x7fffffff && p->score < a[p->secondary].score * oo.drop_ratio)
+            continue;
+        int flag = extra_flag | (p->secondary >= 0 ? 0x100 : 0);
+        if (l && p->secondary < 0) flag |= (oo.flag & MEM_F_NO_MULTI) ? 0x10000 : 0x800;
+        int mapq = p->secondary < 0 ? approx_mapq_se(o, oo, *p) : 0;
+        if (!(oo.flag & MEM_F_KEEP_SUPP_MAPQ) && l && !p->is_alt && mapq > mapq0) mapq = mapq0;
+        if (l == 0) mapq0 = mapq;
+        int sub = p->secondary >= 0 ? -1 : (p->sub > p->csub ? p->sub : p->csub);
+        job_from(jobs[nj++], *p, read, 0, l, flag, mapq, sub);
+        rec_of[k] = l++;
+    }
+    *n_rec = l;
+    if (l == 0) {  // an unmapped record
+        Job& j = jobs[nj++];
+        j.rb = j.re = -1; j.qb = j.qe = 0; j.rid = -1; j.truesc = j.w = j.score = j.sub = j.alt_sc = j.is_alt = 0;
+        j.flag = extra_flag | 0x4; j.mapq = 0; j.read = read; j.kind = 2; j.rec = 0;
+        *n_rec = 1;
+        return nj;
+    }
+    if (oo.flag & MEM_F_ALL) return nj;
+    // mem_gen_alt: the hits of each primary region, kept when there are few enough
+    int tot = 0;
+    for (int i = 0; i < n; ++i) cnt[i] = 0;
+    for (int i = 0; i < n; ++i) {
+        int r = get_pri_idx(oo.XA_drop_ratio, a, i);
+        if (r >= 0) {
+            ++cnt[r]; ++tot;
+            if (a[i].is_alt) cnt[r] |= 1 << 30;  // has_alt
+        }
+    }
+    if (tot == 0) return nj;
+    for (int i = 0; i < n; ++i) {
+        int r = get_pri_idx(oo.XA_drop_ratio, a, i);
+        if (r < 0 || rec_of[r] < 0) continue;  // only the XA of records are written
+        int c = cnt[r] & ((1 << 30) - 1), has_alt = cnt[r] >> 30;
+        if (c > oo.max_XA_hits_alt || (!has_alt && c > oo.max_XA_hits)) continue;
+        int mapq = a[i].secondary < 0 ? approx_mapq_se(o, oo, a[i]) : 0;
+        job_from(jobs[nj++], a[i], read, 1, rec_of[r], 0, mapq, a[i].sub > a[i].csub ? a[i].sub : a[i].csub);
+    }
+    return nj;
+}
+
+__device__ void load_out_opt(OutOpt& oo, const int* ioo, const float* foo, double coef_fac) {
+    oo.T = ioo[0]; oo.max_XA_hits = ioo[1]; oo.max_XA_hits_alt = ioo[2]; oo.min_seed_len = ioo[3];
+    oo.mapQ_coef_len = ioo[4]; oo.flag = ioo[5];
+    oo.drop_ratio = foo[0]; oo.XA_drop_ratio = foo[1]; oo.mask_level = foo[2];
+    oo.mapQ_coef_fac = coef_fac;
+}
+
+// Single-end reads, one thread per read: mem_mark_primary_se (id = first_id + r), then the jobs of
+// mem_reg2sam. Jobs of read r go to jobs[rstart[r] + r, ...) (room for its regions and one more).
+extern "C" __global__ void finalize_se(int n_reads, long long first_id, const long long* rstart, const int* n_reg,
+                                       Reg* regs, int* scratch, const signed char* mat, const int* iopt,
+                                       const int* ioo, const float* foo, double coef_fac, Job* jobs, int* n_jobs,
+                                       int* n_rec) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_reads) return;
+    Opt o;
+    load_opt(o, mat, iopt);
+    OutOpt oo;
+    load_out_opt(oo, ioo, foo, coef_fac);
+    long long s0 = rstart[r];
+    int n = n_reg[r];
+    Reg* a = regs + s0;
+    int* z = scratch + 2 * s0;
+    mark_primary_se(o, oo.mask_level, n, a, first_id + r, z);
+    int nr;
+    n_jobs[r] = reg2sam_jobs(o, oo, a, n, r, 0, jobs + s0 + r, &nr, z, z + n);
+    n_rec[r] = nr;
+}
+
+// ------------------------------------------------------------------ mem_reg2aln: CIGAR, NM, MD
+
+__device__ __forceinline__ int infer_bw(int l1, int l2, int score, int a, int q, int r) {
+    if (l1 == l2 && l1 * a - score < (q + r - a) << 1) return 0;
+    int w = (int)((double)((l1 < l2 ? l1 : l2) * a - score - q) / r + 2.);
+    int d = l1 - l2 < 0 ? l2 - l1 : l1 - l2;
+    if (w < d) w = d;
+    return w;
+}
+
+// The band of bwa_gen_cigar2 for a w_ asked for
+__device__ int gen_cigar_band(const Opt& o, int l_query, int rlen, int w_) {
+    int max_ins = (int)((double)(((l_query + 1) >> 1) * o.mat[0] - o.o_ins) / o.e_ins + 1.);
+    int max_del = (int)((double)(((l_query + 1) >> 1) * o.mat[0] - o.o_del) / o.e_del + 1.);
+    int max_gap = max_ins > max_del ? max_ins : max_del;
+    max_gap = max_gap > 1 ? max_gap : 1;
+    int d = rlen - l_query;
+    d = d < 0 ? -d : d;
+    int w = (max_gap + d + 1) >> 1;
+    w = w < w_ ? w : w_;
+    int min_w = d + 3;
+    return w > min_w ? w : min_w;
+}
+
+// The query (nt4; '-' as N) and reference of a job, both reversed on the reverse strand (bwa_gen_cigar2)
+__device__ void job_seqs(const unsigned char* query, int qb, int l_query, const unsigned char* pac, long long l_pac,
+                         long long rb, int rlen, unsigned char* qbuf, unsigned char* rbuf) {
+    int rev = rb >= l_pac;
+    for (int k = 0; k < rlen; ++k) rbuf[rev ? rlen - 1 - k : k] = (unsigned char)ref_base(pac, l_pac, rb + k);
+    for (int k = 0; k < l_query; ++k) {
+        unsigned char c = query[qb + k];
+        qbuf[rev ? l_query - 1 - k : k] = c < 5 ? c : 4;
+    }
+}
+
+// mem_reg2aln, first pass: the band of the global alignment bwa keeps (w_ of its last bwa_gen_cigar2 call),
+// and the bytes of its backtrack matrix
+extern "C" __global__ void reg2aln_band(int n_jobs, const Job* jobs, const unsigned char* seqs, const long long* off,
+                                        const unsigned char* pac, long long l_pac, const signed char* mat,
+                                        const int* iopt, int* w_final, long long* z_bytes, int* err) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_jobs) return;
+    const Job& j = jobs[t];
+    w_final[t] = 0; z_bytes[t] = 0;
+    if (j.kind == 2) return;
+    Opt o;
+    load_opt(o, mat, iopt);
+    int qb = j.qb, qe = j.qe, l_query = qe - qb;
+    long long rb = j.rb, re = j.re;
+    int rlen = (int)(re - rb);
+    if (rlen > PATCH_CAP || l_query > MAX_LEN) { atomicExch(err, 1); return; }
+    int tmp = infer_bw(l_query, rlen, j.truesc, o.a, o.o_del, o.e_del);
+    int w2 = infer_bw(l_query, rlen, j.truesc, o.a, o.o_ins, o.e_ins);
+    w2 = w2 > tmp ? w2 : tmp;
+    if (w2 > o.w) w2 = w2 < j.w ? w2 : j.w;
+    unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
+    int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
+    const unsigned char* query = seqs + off[j.read];
+    job_seqs(query, qb, l_query, pac, l_pac, rb, rlen, qbuf, rbuf);
+    int i = 0, last_sc = -(1 << 30), score, used;
+    do {
+        w2 = w2 < o.w << 2 ? w2 : o.w << 2;
+        used = w2;
+        if (l_query == rlen && w2 == 0) {
+            score = 0;
+            for (int k = 0; k < l_query; ++k) score += o.mat[rbuf[k] * 5 + qbuf[k]];
+        } else {
+            score = ksw_global2_score(l_query, qbuf, rlen, rbuf, o, gen_cigar_band(o, l_query, rlen, w2), eh_h, eh_e);
+        }
+        if (score == last_sc || w2 == o.w << 2) break;
+        last_sc = score;
+        w2 <<= 1;
+    } while (++i < 3 && score < j.truesc - o.a);
+    w_final[t] = used;
+    if (!(l_query == rlen && used == 0)) {
+        int w = gen_cigar_band(o, l_query, rlen, used);
+        int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
+        z_bytes[t] = (long long)n_col * rlen;
+    }
+}
+
+__device__ __forceinline__ void push_cigar(unsigned* cigar, int* n, int op, int len) {
+    if (*n == 0 || op != (int)(cigar[*n - 1] & 0xf)) cigar[(*n)++] = (unsigned)len << 4 | op;
+    else cigar[*n - 1] += (unsigned)len << 4;
+}
+
+__device__ int put_uint(char* s, int n, unsigned v) {  // decimal digits of v at s + n
+    char d[12];
+    int k = 0;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k) s[n++] = d[--k];
+    return n;
+}
+
+// mem_reg2aln, second pass: the global alignment with its backtrack, CIGAR (bwa's op codes MIDSH),
+// NM and MD, the position. CIGAR and MD of job t: at cig_start[t] and md_start[t].
+extern "C" __global__ void reg2aln_cigar(int n_jobs, const Job* jobs, const unsigned char* seqs,
+                                         const long long* off, const int* lens, const unsigned char* pac,
+                                         long long l_pac, const long long* ctg_off, int n_ctg,
+                                         const signed char* mat, const int* iopt, const int* w_final,
+                                         const long long* z_start, unsigned char* z_all,
+                                         const long long* cig_start, unsigned* cigars, const long long* md_start,
+                                         char* mds, int* a_rid, long long* a_pos, int* a_rev, int* a_ncig,
+                                         int* a_nm, int* a_mdlen) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_jobs) return;
+    const Job& j = jobs[t];
+    if (j.kind == 2) {
+        a_rid[t] = -1; a_pos[t] = -1; a_rev[t] = 0; a_ncig[t] = 0; a_nm[t] = 0; a_mdlen[t] = 0;
+        return;
+    }
+    Opt o;
+    load_opt(o, mat, iopt);
+    int qb = j.qb, qe = j.qe, l_query = qe - qb, l_seq = lens[j.read];
+    long long rb = j.rb, re = j.re;
+    int rlen = (int)(re - rb);
+    unsigned char qbuf[MAX_LEN], rbuf[PATCH_CAP];
+    const unsigned char* query = seqs + off[j.read];
+    job_seqs(query, qb, l_query, pac, l_pac, rb, rlen, qbuf, rbuf);
+    unsigned* cigar = cigars + cig_start[t];
+    char* md = mds + md_start[t];
+    int n_cigar = 0, w_ = w_final[t];
+    if (l_query == rlen && w_ == 0) {
+        cigar[0] = (unsigned)l_query << 4;
+        n_cigar = 1;
+    } else {  // ksw_global2 with the backtrack
+        int w = gen_cigar_band(o, l_query, rlen, w_);
+        int n_col = l_query < 2 * w + 1 ? l_query : 2 * w + 1;
+        unsigned char* z = z_all + z_start[t];
+        int oe_del = o.o_del + o.e_del, oe_ins = o.o_ins + o.e_ins;
+        int eh_h[MAX_LEN + 2], eh_e[MAX_LEN + 2];
+        int jj;
+        eh_h[0] = 0; eh_e[0] = MINUS_INF;
+        for (jj = 1; jj <= l_query && jj <= w; ++jj) { eh_h[jj] = -(o.o_ins + o.e_ins * jj); eh_e[jj] = MINUS_INF; }
+        for (; jj <= l_query; ++jj) eh_h[jj] = eh_e[jj] = MINUS_INF;
+        for (int i = 0; i < rlen; ++i) {
+            int f = MINUS_INF, h1, beg, end, x;
+            const signed char* mrow = o.mat + rbuf[i] * 5;
+            beg = i > w ? i - w : 0;
+            end = i + w + 1 < l_query ? i + w + 1 : l_query;
+            h1 = beg == 0 ? -(o.o_del + o.e_del * (i + 1)) : MINUS_INF;
+            unsigned char* zi = z + (long long)i * n_col;
+            for (jj = beg; jj < end; ++jj) {
+                int h, m = eh_h[jj], e = eh_e[jj];
+                unsigned char d;
+                eh_h[jj] = h1;
+                m += mrow[qbuf[jj]];
+                d = m >= e ? 0 : 1;
+                h = m >= e ? m : e;
+                d = h >= f ? d : 2;
+                h = h >= f ? h : f;
+                h1 = h;
+                x = m - oe_del;
+                e -= o.e_del;
+                d |= e > x ? 1 << 2 : 0;
+                e = e > x ? e : x;
+                eh_e[jj] = e;
+                x = m - oe_ins;
+                f -= o.e_ins;
+                d |= f > x ? 2 << 4 : 0;
+                f = f > x ? f : x;
+                zi[jj - beg] = d;
+            }
+            eh_h[end] = h1; eh_e[end] = MINUS_INF;
+        }
+        int i = rlen - 1, k = (i + w + 1 < l_query ? i + w + 1 : l_query) - 1, which = 0;
+        while (i >= 0 && k >= 0) {
+            which = z[(long long)i * n_col + (k - (i > w ? i - w : 0))] >> (which << 1) & 3;
+            if (which == 0) { push_cigar(cigar, &n_cigar, 0, 1); --i; --k; }
+            else if (which == 1) { push_cigar(cigar, &n_cigar, 2, 1); --i; }
+            else { push_cigar(cigar, &n_cigar, 1, 1); --k; }
+        }
+        if (i >= 0) push_cigar(cigar, &n_cigar, 2, i + 1);
+        if (k >= 0) push_cigar(cigar, &n_cigar, 1, k + 1);
+        for (i = 0; i < n_cigar >> 1; ++i) {
+            unsigned x = cigar[i]; cigar[i] = cigar[n_cigar - 1 - i]; cigar[n_cigar - 1 - i] = x;
+        }
+    }
+    // NM and MD, on the sequences as aligned (reversed on the reverse strand)
+    const char* int2base = rb < l_pac ? "ACGTN" : "TGCAN";
+    int x = 0, y = 0, u = 0, n_mm = 0, n_gap = 0, ml = 0;
+    for (int k = 0; k < n_cigar; ++k) {
+        int op = cigar[k] & 0xf, len = cigar[k] >> 4;
+        if (op == 0) {
+            for (int i = 0; i < len; ++i) {
+                if (qbuf[x + i] != rbuf[y + i]) {
+                    ml = put_uint(md, ml, u);
+                    md[ml++] = int2base[rbuf[y + i]];
+                    ++n_mm; u = 0;
+                } else ++u;
+            }
+            x += len; y += len;
+        } else if (op == 2) {
+            if (k > 0 && k < n_cigar - 1) {
+                ml = put_uint(md, ml, u);
+                md[ml++] = '^';
+                for (int i = 0; i < len; ++i) md[ml++] = int2base[rbuf[y + i]];
+                u = 0; n_gap += len;
+            }
+            y += len;
+        } else if (op == 1) { x += len; n_gap += len; }
+    }
+    ml = put_uint(md, ml, u);
+    int is_rev;
+    long long pos = rb < l_pac ? rb : re - 1;
+    is_rev = pos >= l_pac;
+    pos = depos(l_pac, pos);
+    if (n_cigar > 0) {  // squeeze out leading or trailing deletions
+        if ((cigar[0] & 0xf) == 2) {
+            pos += cigar[0] >> 4;
+            --n_cigar;
+            for (int k = 0; k < n_cigar; ++k) cigar[k] = cigar[k + 1];
+        } else if ((cigar[n_cigar - 1] & 0xf) == 2) {
+            --n_cigar;
+        }
+    }
+    if (qb != 0 || qe != l_seq) {  // add clipping to CIGAR
+        int clip5 = is_rev ? l_seq - qe : qb, clip3 = is_rev ? qb : l_seq - qe;
+        if (clip5) {
+            for (int k = n_cigar; k > 0; --k) cigar[k] = cigar[k - 1];
+            cigar[0] = (unsigned)clip5 << 4 | 3;
+            ++n_cigar;
+        }
+        if (clip3) cigar[n_cigar++] = (unsigned)clip3 << 4 | 3;
+    }
+    int rid = pos2rid(ctg_off, n_ctg, l_pac, pos);
+    a_rid[t] = rid; a_pos[t] = pos - ctg_off[rid]; a_rev[t] = is_rev; a_ncig[t] = n_cigar;
+    a_nm[t] = n_mm + n_gap; a_mdlen[t] = ml;
+}
+
+// ------------------------------------------------------------------ BAM records (mem_aln2sam)
+
+struct Buf {  // counts bytes when p is null
+    unsigned char* p;
+    long long n;
+    __device__ void c(unsigned char x) { if (p) p[n] = x; ++n; }
+    __device__ void u16(unsigned v) { c(v & 0xff); c((v >> 8) & 0xff); }
+    __device__ void u32(unsigned v) { c(v & 0xff); c((v >> 8) & 0xff); c((v >> 16) & 0xff); c(v >> 24); }
+    __device__ void str(const char* s, int l) { for (int i = 0; i < l; ++i) c((unsigned char)s[i]); }
+    __device__ void dec(long long v) {
+        if (v < 0) { c('-'); v = -v; }
+        char d[20];
+        int k = 0;
+        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+        while (k) c((unsigned char)d[--k]);
+    }
+    // an integer tag, with the smallest type, as samtools stores i of a SAM text
+    __device__ void itag(char t0, char t1, long long v) {
+        c(t0); c(t1);
+        if (v >= 0) {
+            if (v <= 255) { c('C'); c((unsigned char)v); }
+            else if (v <= 65535) { c('S'); u16((unsigned)v); }
+            else { c('I'); u32((unsigned)v); }
+        } else {
+            if (v >= -128) { c('c'); c((unsigned char)(signed char)v); }
+            else if (v >= -32768) { c('s'); u16((unsigned)(unsigned short)(short)v); }
+            else { c('i'); u32((unsigned)(int)v); }
+        }
+    }
+};
+
+__device__ __forceinline__ int reg2bin(long long beg, long long end) {
+    --end;
+    if (beg >> 14 == end >> 14) return (int)(((1 << 15) - 1) / 7 + (beg >> 14));
+    if (beg >> 17 == end >> 17) return (int)(((1 << 12) - 1) / 7 + (beg >> 17));
+    if (beg >> 20 == end >> 20) return (int)(((1 << 9) - 1) / 7 + (beg >> 20));
+    if (beg >> 23 == end >> 23) return (int)(((1 << 6) - 1) / 7 + (beg >> 23));
+    if (beg >> 26 == end >> 26) return (int)(((1 << 3) - 1) / 7 + (beg >> 26));
+    return 0;
+}
+
+struct Alns {  // mem_reg2aln of every job, and the contigs
+    const Job* jobs;
+    const int *rid, *rev, *ncig, *nm, *mdlen;
+    const long long *pos, *cig_start, *md_start;
+    const unsigned* cigars;
+    const char* mds;
+    const char* ctg_names;
+    const long long* ctg_name_off;
+};
+
+__device__ void put_ctg(Buf& b, const Alns& A, int rid) {
+    long long o0 = A.ctg_name_off[rid], o1 = A.ctg_name_off[rid + 1];
+    for (long long k = o0; k < o1; ++k) b.c((unsigned char)A.ctg_names[k]);
+}
+
+__device__ void put_cigar_text(Buf& b, const Alns& A, int t, const char* ops) {
+    const unsigned* cg = A.cigars + A.cig_start[t];
+    for (int k = 0; k < A.ncig[t]; ++k) { b.dec(cg[k] >> 4); b.c(ops[cg[k] & 0xf]); }
+}
+
+__device__ __forceinline__ int seq4(int c) { return c == 0 ? 1 : c == 1 ? 2 : c == 2 ? 4 : c == 3 ? 8 : 15; }
+
+// The BAM records of one read: records jobs[j0, j0 + n_rec), XA entries after them, up to j0 + n_jobs.
+__device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int n_jobs, int n_rec,
+                                        const char* name, int l_name, const unsigned char* seq,
+                                        const unsigned char* qual, int l_seq, const char* rg, int l_rg,
+                                        int opt_flag) {
+    long long start = b.n;
+    for (int which = 0; which < n_rec; ++which) {
+        long long t = j0 + which;
+        const Job& jb = A.jobs[t];
+        int rid = A.rid[t], is_rev = A.rev[t], n_cigar = rid >= 0 ? A.ncig[t] : 0;
+        long long pos = A.pos[t];
+        int flag = jb.flag | (rid < 0 ? 0x4 : 0) | (is_rev ? 0x10 : 0);
+        int flag16 = (flag & 0xffff) | (flag & 0x10000 ? 0x100 : 0);
+        const unsigned* cg = A.cigars + A.cig_start[t];
+        bool hard = which && !(opt_flag & MEM_F_SOFTCLIP) && !jb.is_alt;
+        // SEQ and QUAL: none for secondary hits; clipped bases dropped for supplementary ones
+        int qb = 0, qe = l_seq;
+        if (flag16 & 0x100) qe = 0;
+        else if (n_cigar && hard) {
+            int c0 = cg[0] & 0xf, c1 = cg[n_cigar - 1] & 0xf;
+            int l0 = (c0 == 3 || c0 == 4) ? (int)(cg[0] >> 4) : 0;
+            int l1 = (c1 == 3 || c1 == 4) ? (int)(cg[n_cigar - 1] >> 4) : 0;
+            if (!is_rev) { qb += l0; qe -= l1; }
+            else { qe -= l0; qb += l1; }
+        }
+        int out_len = qe - qb;
+        long long rlen = 0;
+        for (int k = 0; k < n_cigar; ++k) {
+            int op = cg[k] & 0xf;
+            if (op == 0 || op == 2) rlen += cg[k] >> 4;
+        }
+        long long rec0 = b.n;
+        b.u32(0);  // block_size, set at the end
+        b.u32((unsigned)(rid >= 0 ? rid : -1));
+        b.u32((unsigned)(rid >= 0 ? pos : -1));
+        b.c((unsigned char)(l_name + 1));
+        b.c((unsigned char)(rid >= 0 ? jb.mapq : 0));
+        long long bpos = rid >= 0 ? pos : -1;
+        b.u16((unsigned)reg2bin(bpos, (rid >= 0 && n_cigar && !(flag16 & 0x4)) ? bpos + rlen : bpos + 1));
+        b.u16((unsigned)n_cigar);
+        b.u16((unsigned)flag16);
+        b.u32((unsigned)out_len);
+        b.u32((unsigned)-1); b.u32((unsigned)-1); b.u32(0);  // mate: none for single-end reads
+        b.str(name, l_name); b.c(0);
+        for (int k = 0; k < n_cigar; ++k) {
+            int c = cg[k] & 0xf;
+            if (hard && (c == 3 || c == 4)) c = 4;
+            b.u32((cg[k] >> 4) << 4 | (c == 3 ? 4 : c == 4 ? 5 : c));
+        }
+        for (int i = 0; i < out_len; i += 2) {
+            int x[2];
+            for (int h = 0; h < 2; ++h) {
+                int k = i + h;
+                if (k >= out_len) { x[h] = 0; continue; }
+                int c = is_rev ? seq[qe - 1 - k] : seq[qb + k];
+                c = c > 4 ? 4 : c;
+                if (is_rev && c < 4) c = 3 - c;
+                x[h] = seq4(c);
+            }
+            b.c((unsigned char)(x[0] << 4 | x[1]));
+        }
+        for (int k = 0; k < out_len; ++k) b.c((unsigned char)((is_rev ? qual[qe - 1 - k] : qual[qb + k]) - 33));
+        // tags
+        if (n_cigar) {
+            b.itag('N', 'M', A.nm[t]);
+            b.c('M'); b.c('D'); b.c('Z'); b.str(A.mds + A.md_start[t], A.mdlen[t]); b.c(0);
+        }
+        if (jb.score >= 0) b.itag('A', 'S', jb.score);
+        if (jb.sub >= 0) b.itag('X', 'S', jb.sub);
+        if (l_rg) { b.c('R'); b.c('G'); b.c('Z'); b.str(rg, l_rg); b.c(0); }
+        if (!(flag16 & 0x100)) {
+            int i;
+            for (i = 0; i < n_rec; ++i)
+                if (i != which && !(A.jobs[j0 + i].flag & 0x100)) break;
+            if (i < n_rec) {
+                b.c('S'); b.c('A'); b.c('Z');
+                for (i = 0; i < n_rec; ++i) {
+                    long long u = j0 + i;
+                    if (i == which || (A.jobs[u].flag & 0x100)) continue;
+                    put_ctg(b, A, A.rid[u]); b.c(',');
+                    b.dec(A.pos[u] + 1); b.c(',');
+                    b.c(A.rev[u] ? '-' : '+'); b.c(',');
+                    put_cigar_text(b, A, (int)u, "MIDSH"); b.c(',');
+                    b.dec(A.jobs[u].mapq); b.c(',');
+                    b.dec(A.nm[u]); b.c(';');
+                }
+                b.c(0);
+            }
+        }
+        int n_xa = 0;
+        for (int k = n_rec; k < n_jobs; ++k)
+            if (A.jobs[j0 + k].rec == which) ++n_xa;
+        if (n_xa) {
+            b.c('X'); b.c('A'); b.c('Z');
+            for (int k = n_rec; k < n_jobs; ++k) {
+                long long u = j0 + k;
+                if (A.jobs[u].rec != which) continue;
+                put_ctg(b, A, A.rid[u]); b.c(',');
+                b.c(A.rev[u] ? '-' : '+'); b.dec(A.pos[u] + 1); b.c(',');
+                put_cigar_text(b, A, (int)u, "MIDSHN"); b.c(',');
+                b.dec(A.nm[u]); b.c(';');
+            }
+            b.c(0);
+        }
+        if (b.p) {  // block_size
+            unsigned bs = (unsigned)(b.n - rec0 - 4);
+            b.p[rec0] = bs & 0xff; b.p[rec0 + 1] = (bs >> 8) & 0xff; b.p[rec0 + 2] = (bs >> 16) & 0xff;
+            b.p[rec0 + 3] = bs >> 24;
+        }
+    }
+    return b.n - start;
+}
+
+// Single-end BAM records, one thread per read: sizes (out null) or bytes at out + out_off[r].
+extern "C" __global__ void bam_se(int n_reads, const long long* jstart, const int* n_jobs, const int* n_rec,
+                                  const Job* jobs, const int* a_rid, const long long* a_pos, const int* a_rev,
+                                  const int* a_ncig, const int* a_nm, const int* a_mdlen, const long long* cig_start,
+                                  const unsigned* cigars, const long long* md_start, const char* mds,
+                                  const char* ctg_names, const long long* ctg_name_off, const unsigned char* names,
+                                  const long long* name_off, const int* name_len, const unsigned char* seqs,
+                                  const unsigned char* quals, const long long* off, const int* lens, const char* rg,
+                                  int l_rg, int opt_flag, long long* sizes, unsigned char* out,
+                                  const long long* out_off) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_reads) return;
+    Alns A;
+    A.jobs = jobs; A.rid = a_rid; A.pos = a_pos; A.rev = a_rev; A.ncig = a_ncig; A.nm = a_nm; A.mdlen = a_mdlen;
+    A.cig_start = cig_start; A.cigars = cigars; A.md_start = md_start; A.mds = mds;
+    A.ctg_names = ctg_names; A.ctg_name_off = ctg_name_off;
+    Buf b;
+    b.p = out ? out + out_off[r] : 0;
+    b.n = 0;
+    long long n = write_read_records(b, A, jstart[r], n_jobs[r], n_rec[r], (const char*)names + name_off[r],
+                                     name_len[r], seqs + off[r], quals + off[r], lens[r], rg, l_rg, opt_flag);
+    if (!out) sizes[r] = n;
+}
 """
 
 

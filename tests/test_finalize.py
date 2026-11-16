@@ -24,7 +24,25 @@ pytestmark = pytest.mark.skipif(
     reason="run scripts/make_test_data.sh and tests/oracle/build.sh",
 )
 
-COLUMNS = "read region rb re qb qe rid score truesc w seedcov seedlen0 frac_rep sub csub n_comp is_alt".split()
+COLUMNS = [
+    "read",
+    "region",
+    "rb",
+    "re",
+    "qb",
+    "qe",
+    "rid",
+    "score",
+    "truesc",
+    "w",
+    "seedcov",
+    "seedlen0",
+    "frac_rep",
+    "sub",
+    "csub",
+    "n_comp",
+    "is_alt",
+]
 
 
 def bwa_regions(fq: Path, ref: Path | None = None) -> np.ndarray:
