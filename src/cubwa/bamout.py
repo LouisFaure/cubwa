@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-PIECE_BYTES = 16 << 20  # data compressed at a time: nvCOMP takes about 10 times that in buffers
+PIECE_BYTES = 64 << 20  # data compressed at a time: nvCOMP takes about 10 times that in buffers
 
 _SOURCE = r"""
 #define POLY 0xedb88320u
