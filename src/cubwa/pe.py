@@ -27,6 +27,8 @@ THREADS = 64
 RESCUE_BUCKETS = (64, 256, 1024, 3584)
 RESCUE_BYTES = 8 * 3 + 4 * 4 + 2 * 2 + 1
 FORCE_REDO = False  # tests only: redo the rescue of every pair with pe_rescue
+PRESORT_MIN, PRESORT_MAX = 64, 8192  # lists whose mark_primary sort runs one warp per read
+PAIR_WARP_MIN = 128  # pairs with this many hits run pe_pair one warp each
 MAX_WARPS = 108 * 16  # warps of the warp kernels; each loops over its items with its own scratch
 
 
@@ -132,28 +134,39 @@ def _rescue(index: BwaIndex, batch, rr0: ReadRegions, pes_gpu, pair_batch_gpu, p
     n_pairs = n_reads // 2
     mat, iopt, ioo, foo, coef_fac, ipe, ctg_off, ctg_len = consts
     max_len = _kernels.len_bucket(int(batch.lengths.max()))
-    grid = ((n_pairs + THREADS - 1) // THREADS,)
     plan_args = (
-        np.int32(n_pairs), rr0.start, rr0.count, rr0.regs, batch.lengths, pes_gpu, pair_batch_gpu,
+        rr0.start, rr0.count, rr0.regs, batch.lengths, pes_gpu, pair_batch_gpu,
         np.int64(index.l_pac), ctg_off, ctg_len, np.int32(len(index.contigs)), mat, iopt, ioo, foo, coef_fac, ipe,
     )  # fmt: skip
-    plan = _kernels.kernel("rescue_plan", max_len)
+    _plan = _kernels.kernel("rescue_plan", max_len)
+    many = rr0.count.reshape(-1, 2).sum(axis=1) >= PAIR_WARP_MIN  # these pairs one warp each
+    plists = [(cp.flatnonzero(~many).astype(cp.int32), 0), (cp.flatnonzero(many).astype(cp.int32), 1)]
+
+    def plan(*out, plists=plists):
+        for pl, warp in plists:
+            m = int(pl.size)
+            if m:
+                grid = ((m + (THREADS // 32 if warp else THREADS) - 1) // (THREADS // 32 if warp else THREADS),)
+                _plan(grid, (THREADS,), (np.int32(m), pl, np.int32(warp), *plan_args, *out))
+
     n_jobs = cp.zeros(n_pairs, cp.int32)
     n_into = cp.zeros(n_reads, cp.int32)
-    plan(grid, (THREADS,), (*plan_args, n_jobs, n_into, np.uint64(0), np.uint64(0)))
+    plan(n_jobs, n_into, np.uint64(0), np.uint64(0))
     rr, cap = _regrow(rr0, n_into.astype(cp.int64))
     del n_into
     jstart = cp.zeros(n_pairs + 1, cp.int64)
     cp.cumsum(n_jobs, out=jstart[1:])
     n_sw = int(jstart[-1])
     jobs = cp.empty(max(n_sw, 1), _sw.SW_JOB_DTYPE)
-    plan(grid, (THREADS,), (*plan_args, n_jobs, np.uint64(0), jstart, jobs))
+    plan(n_jobs, np.uint64(0), jstart, jobs)
+    del plists, plan
     res = cp.zeros(max(n_sw, 1), _sw.SW_OUT_DTYPE)
     res["status"] = 2
     tables = _sw.score_tables(score_matrix(opt.a, opt.b), opt.o_del, opt.e_del, opt.o_ins, opt.e_ins)
     if n_sw and tables is not None:
         lut, hc, shift, mx_mat = tables
-        _sw.module(_sw.nseg_for(int(batch.lengths.max()))).get_function("sw_u8_jobs")(
+        same_gap = opt.o_del + opt.e_del == opt.o_ins + opt.e_ins
+        _sw.module(_sw.nseg_for(int(batch.lengths.max())), same_gap).get_function("sw_u8_jobs")(
             ((n_sw + 255) // 256,),
             (256,),
             (
@@ -289,33 +302,34 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     sstart = cp.zeros(n_pairs + 1, cp.int64)
     cp.cumsum(pair_bytes, out=sstart[1:])
     scratch = cp.empty(max(int(sstart[-1]), 16), cp.uint8)
-    if n_pairs:
-        _kernels.kernel("pe_pair", max_len)(
-            ((n_pairs + THREADS - 1) // THREADS,),
-            (THREADS,),
+    # the sort of mark_primary for the long lists, one warp per read
+    sorted_ = cp.zeros(n_reads, cp.uint8)
+    long = cp.flatnonzero((rr.count >= PRESORT_MIN) & (rr.count <= PRESORT_MAX)).astype(cp.int32)
+    if long.size:
+        tstart = cp.zeros(int(long.size) + 1, cp.int64)
+        cp.cumsum(rr.count[long], out=tstart[1:])
+        tmp = cp.empty(int(tstart[-1]), dtype=REG_DTYPE)
+        _kernels.kernel("presort_primary", max_len)(
+            ((int(long.size) + 3) // 4,),
+            (128,),
             (
-                np.int32(n_pairs),
-                np.int64(batch.first_id // 2),
-                rr.start,
-                rr.count,
-                rr.regs,
-                pes_gpu,
-                pair_batch_gpu,
-                np.int64(index.l_pac),
-                ctg_off,
-                mat,
-                iopt,
-                ioo,
-                foo,
-                coef_fac,
-                ipe,
-                scratch,
-                sstart,
-                jroom,
-                jobs,
-                n_jobs,
-                n_rec,
+                np.int32(long.size), long, np.int64(batch.first_id // 2 * 2), rr.start, rr.count, rr.regs,
+                tstart, tmp, sorted_,
             ),
-        )
+        )  # fmt: skip
+        del tmp, tstart
+    if n_pairs:
+        args = (
+            np.int64(batch.first_id // 2), rr.start, rr.count, rr.regs, pes_gpu, pair_batch_gpu, np.int64(index.l_pac),
+            ctg_off, mat, iopt, ioo, foo, coef_fac, ipe, scratch, sstart, jroom, jobs, n_jobs, n_rec, sorted_,
+        )  # fmt: skip
+        many = n_pair_regs >= PAIR_WARP_MIN  # these pairs one warp each
+        for name, plist, per_block in (("pe_pair", ~many, THREADS), ("pe_pair_warp", many, THREADS // 32)):
+            plist = cp.flatnonzero(plist).astype(cp.int32)
+            m = int(plist.size)
+            if m:
+                _kernels.kernel(name, max_len)(
+                    ((m + per_block - 1) // per_block,), (THREADS,), (np.int32(m), *args, plist)
+                )
     del rr, scratch
     return _compact(jobs, jroom[:-1], n_jobs, n_rec)

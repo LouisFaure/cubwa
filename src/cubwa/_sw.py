@@ -127,13 +127,19 @@ __device__ Pass ksw_u8_pass(int qlen, const unsigned char* ms, int l_ms, int is_
                         unsigned s = prmt(lut_lo, lut_hi, x ? QS[j][w] >> 16 : QS[j][w]);
                         unsigned e = x ? HI2(E[j][w]) : LO2(E[j][w]);
                         unsigned hold = x ? HI2(H[j][w]) : LO2(H[j][w]);
-                        unsigned v = hmax(hadd(h[m], s), H1024);  // adds(h, S) then subs(shift)
-                        v = hmax(v, e);
+                        // adds(h, S) then subs(shift), saturated at 0 by e (E is never below 0)
+                        unsigned v = hmax(hadd(h[m], s), e);
                         v = hmax(v, f[m]);
                         mx[m] = hmax(mx[m], v);
                         hn[x] = v;
+#ifdef SAME_GAP  // o_del + e_del == o_ins + e_ins
+                        unsigned vo = hadd(v, NOED);
+                        en[x] = hmax(hmax(hadd(e, NED), vo), H1024);
+                        f[m] = hmax(hadd(f[m], NEI), vo);
+#else
                         en[x] = hmax(hmax(hadd(e, NED), hadd(v, NOED)), H1024);
-                        f[m] = hmax(hadd(f[m], NEI), hadd(v, NOEI));  // clamped below before the lazy-F loop
+                        f[m] = hmax(hadd(f[m], NEI), hadd(v, NOEI));
+#endif
                         h[m] = hold;
                     }
                     H[j][w] = PACK(hn[0], hn[1]);
@@ -141,9 +147,8 @@ __device__ Pass ksw_u8_pass(int qlen, const unsigned char* ms, int l_ms, int is_
                 }
             }
         }
-        // the lazy-F loop, stopped when no lane has f > h (allzero_16(subs(f, h)))
-#pragma unroll
-        for (int m = 0; m < 8; ++m) f[m] = hmax(f[m], H1024);
+        // the lazy-F loop, stopped when no lane has f > h (allzero_16(subs(f, h))). f is not saturated at 0: a
+        // value below it acts as 0 in every max and test (h and h - gapo saturated are never below 0)
         for (int kk = 0; kk < 16; ++kk) {
 #pragma unroll
             for (int m = 7; m > 0; --m) f[m] = prmt(f[m - 1], f[m], 0x5432);
@@ -158,8 +163,8 @@ __device__ Pass ksw_u8_pass(int qlen, const unsigned char* ms, int l_ms, int is_
                         unsigned a0 = hmax(LO2(H[j][w]), f[2 * w]), a1 = hmax(HI2(H[j][w]), f[2 * w + 1]);
                         H[j][w] = PACK(a0, a1);
                         a0 = hmax(hadd(a0, NOEI), H1024); a1 = hmax(hadd(a1, NOEI), H1024);
-                        f[2 * w] = hmax(hadd(f[2 * w], NEI), H1024);
-                        f[2 * w + 1] = hmax(hadd(f[2 * w + 1], NEI), H1024);
+                        f[2 * w] = hadd(f[2 * w], NEI);
+                        f[2 * w + 1] = hadd(f[2 * w + 1], NEI);
                         gt |= (hmax(f[2 * w], a0) ^ a0) | (hmax(f[2 * w + 1], a1) ^ a1);  // some f > h
                     }
                     if (gt == 0) done = true;
@@ -249,10 +254,11 @@ extern "C" __global__ void sw_u8_jobs(int n, const SwJob* jobs, const unsigned c
 
 
 @cache
-def module(nseg: int):
+def module(nseg: int, same_gap: bool = False):
     import cupy as cp
 
-    return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DNSEG={nseg}"))
+    extra = ("-DSAME_GAP",) if same_gap else ()
+    return cp.RawModule(code=SOURCE, options=("-std=c++14", f"-DNSEG={nseg}", *extra))
 
 
 def nseg_for(max_len: int) -> int:

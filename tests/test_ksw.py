@@ -102,8 +102,9 @@ def _pack(seq: np.ndarray) -> np.ndarray:
     return (s[:, 0] << 6 | s[:, 1] << 4 | s[:, 2] << 2 | s[:, 3]).astype(np.uint8)
 
 
+@pytest.mark.parametrize("same_gap", [False, True])
 @pytest.mark.parametrize("seed", [1, 2])
-def test_sw_u8_jobs_match_bwa(seed):
+def test_sw_u8_jobs_match_bwa(seed, same_gap):
     """The thread-per-job ksw_align2 (u8) on windows of a packed reference, both strands, mates reversed or not."""
     import cupy as cp
 
@@ -139,7 +140,7 @@ def test_sw_u8_jobs_match_bwa(seed):
     tables = _sw.score_tables(mat, 6, 1, 6, 1)
     lut, hc, shift, mx_mat = tables
     out = cp.zeros(len(js), _sw.SW_OUT_DTYPE)
-    fn = _sw.module(_sw.nseg_for(qlen)).get_function("sw_u8_jobs")
+    fn = _sw.module(_sw.nseg_for(qlen), same_gap).get_function("sw_u8_jobs")  # bwa's gaps are the same
     fn(
         ((len(js) + 63) // 64,),
         (64,),
