@@ -56,6 +56,8 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
     lengths = cp.asarray(lengths, dtype=cp.int32)
     n = int(lengths.shape[0])
     max_len = _kernels.len_bucket(int(lengths.max()) if n else 1)
+    if int(index.L2[4]) >= 1 << 36:
+        raise ValueError("cubwa seeding needs a BWT shorter than 2^36")
     L2 = cp.asarray(index.L2)
     grid = ((n + THREADS - 1) // THREADS,)
 

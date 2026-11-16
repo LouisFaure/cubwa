@@ -113,10 +113,30 @@ __device__ __forceinline__ void push(Out& o, const Intv& v) {
     ++o.n;
 }
 
+// An interval of the lists of smem1 in 16 bytes: the low 32 bits of x[0..2], then their bits 32-35 and the end
+// of the match (the lists hold no start). Needs a BWT shorter than 2^36 (cubwa.seeds checks).
+struct IntvP { u32 a, b, c, d; };
+
+__device__ __forceinline__ IntvP pack(const Intv& v) {
+    IntvP p;
+    p.a = (u32)v.x[0]; p.b = (u32)v.x[1]; p.c = (u32)v.x[2];
+    p.d = (u32)(v.x[0] >> 32) | (u32)(v.x[1] >> 32) << 4 | (u32)(v.x[2] >> 32) << 8 | (u32)v.info << 12;
+    return p;
+}
+
+__device__ __forceinline__ Intv unpack(const IntvP& p) {
+    Intv v;
+    v.x[0] = (u64)(p.d & 15) << 32 | p.a;
+    v.x[1] = (u64)(p.d >> 4 & 15) << 32 | p.b;
+    v.x[2] = (u64)(p.d >> 8 & 15) << 32 | p.c;
+    v.info = p.d >> 12;
+    return v;
+}
+
 // bwt_smem1 (bwt_smem1a with max_intv = 0). The SMEMs go to o, those shorter than
 // min_len left out, sorted by start. prev and curr hold MAX_LEN + 1 intervals.
 __device__ int smem1(const Fm& fm, int len, const unsigned char* q, int x, int min_intv, int min_len, Out& o,
-                     Intv* prev, Intv* curr) {
+                     IntvP* prev, IntvP* curr) {
     if (q[x] > 3) return x + 1;
     if (min_intv < 1) min_intv = 1;
     Intv ik, ok[4];
@@ -128,28 +148,29 @@ __device__ int smem1(const Fm& fm, int len, const unsigned char* q, int x, int m
             int c = 3 - q[i];
             extend(fm, ik, ok, 0);
             if (ok[c].x[2] != ik.x[2]) {
-                curr[nc++] = ik;
+                curr[nc++] = pack(ik);
                 if (ok[c].x[2] < (u64)min_intv) break;
             }
             ik = ok[c];
             ik.info = i + 1;
         } else {
-            curr[nc++] = ik;
+            curr[nc++] = pack(ik);
             break;
         }
     }
-    if (i == len) curr[nc++] = ik;
-    reverse(curr, nc);
-    int ret = (int)curr[0].info;
-    Intv* t = curr; curr = prev; prev = t; np = nc;
+    if (i == len) curr[nc++] = pack(ik);
+    for (int j = 0; j < nc >> 1; ++j) { IntvP t = curr[nc - 1 - j]; curr[nc - 1 - j] = curr[j]; curr[j] = t; }
+    int ret = (int)(curr[0].d >> 12);
+    IntvP* t = curr; curr = prev; prev = t; np = nc;
 
     int seg = o.n, any = 0;
     long long last_start = 0;  // start of the last SMEM of this call, kept or not
     for (i = x - 1; i >= -1; --i) {  // backward search
         int c = i < 0 ? -1 : q[i] < 4 ? q[i] : -1;
         nc = 0;
+        u64 last_x2 = 0;  // the size of curr[nc - 1]
         for (int j = 0; j < np; ++j) {
-            const Intv& p = prev[j];
+            Intv p = unpack(prev[j]);
             if (c >= 0) extend(fm, p, ok, 1);
             if (c < 0 || ok[c].x[2] < (u64)min_intv) {
                 if (nc == 0 && (!any || i + 1 < last_start)) {  // skip contained matches
@@ -160,9 +181,10 @@ __device__ int smem1(const Fm& fm, int len, const unsigned char* q, int x, int m
                     if ((int)((u32)m.info - (u32)(m.info >> 32)) >= min_len) push(o, m);
                     if (o.n > o.cap) return ret;  // out of room: the read is redone by collect_intv_warp
                 }
-            } else if (nc == 0 || ok[c].x[2] != curr[nc - 1].x[2]) {
+            } else if (nc == 0 || ok[c].x[2] != last_x2) {
                 ok[c].info = p.info;
-                curr[nc++] = ok[c];
+                curr[nc++] = pack(ok[c]);
+                last_x2 = ok[c].x[2];
             }
         }
         if (nc == 0) break;
@@ -240,7 +262,7 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
     for (int i = 0; i < 5; ++i) fm.L2[i] = L2[i];
     const unsigned char* q = seqs + off[r];
     int len = lens[r];
-    Intv prev[MAX_LEN + 1], curr[MAX_LEN + 1];
+    IntvP prev[MAX_LEN + 1], curr[MAX_LEN + 1];
     Out o; o.a = out + (long long)t * cap; o.n = 0; o.cap = cap;
 
     // first pass: all SMEMs
