@@ -13,6 +13,8 @@ from .options import MemOptions
 INTV_DTYPE = np.dtype([("x0", "<u8"), ("x1", "<u8"), ("x2", "<u8"), ("info", "<u8")])
 THREADS = 64  # slightly faster than 128 or 256 on an A100
 FIRST_CAP = 32  # interval slots per read in the first round
+HEAVY_CAP = 256  # then for the reads that had more
+WARPS = 4  # warps per block of collect_intv_warp
 
 
 @dataclass
@@ -54,11 +56,15 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
     L2 = cp.asarray(index.L2)
     fn = _kernels.kernel("collect_intv", max_len)
 
-    # Each round gives every read cap slots; reads with more intervals are redone with 4x the slots
+    # Round 1: one thread per read, FIRST_CAP slots; a read with more intervals stops early. Those reads (the
+    # repetitive ones) are redone one warp per read, with HEAVY_CAP slots, then with as many as they need.
     counts = cp.zeros(n, dtype=cp.int32)
     rounds = []  # (reads, out, cnt, cap)
     todo = cp.arange(n, dtype=cp.int32)
     cap = FIRST_CAP
+    heavy = _kernels.kernel("collect_intv_warp", max_len)
+    smem = WARPS * 2 * (max_len + 1) * INTV_DTYPE.itemsize
+    heavy.max_dynamic_shared_size_bytes = smem
     while todo.size:
         m = int(todo.size)
         out = cp.empty(m * cap, dtype=INTV_DTYPE)
@@ -80,12 +86,16 @@ def collect_intervals(index: BwaIndex, codes, offsets, lengths, opt: MemOptions 
             np.int32(opt.split_width),
             np.int32(opt.max_mem_intv),
         )
-        fn(((m + THREADS - 1) // THREADS,), (THREADS,), args)
+        if not rounds:
+            fn(((m + THREADS - 1) // THREADS,), (THREADS,), args)
+        else:
+            heavy(((m + WARPS - 1) // WARPS,), (32 * WARPS,), args, shared_mem=smem)
         ok = cnt <= cap
         counts[todo[ok]] = cnt[ok]
         rounds.append((todo, out, cnt, cap))
-        todo = todo[~ok]
-        cap *= 4
+        bad = ~ok
+        todo = todo[bad]
+        cap = HEAVY_CAP if len(rounds) == 1 else max(cap * 2, int(cnt[bad].max()) if todo.size else 0)
 
     start = cp.zeros(n + 1, dtype=cp.int64)
     cp.cumsum(counts, out=start[1:])

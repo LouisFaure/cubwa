@@ -39,20 +39,23 @@ __device__ __forceinline__ u32 word(const Block& b, int i) {  // word i of the 8
     return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
 }
 
-// bwt_occ4 from a loaded block: occurrences of A, C, G, T in bwt[0, k], k already shifted for the primary
+// bwt_occ4 from a loaded block: occurrences of A, C, G, T in bwt[0, k], k already shifted for the primary.
+// Per word, the high and the low bits of the 16 symbols: T has both, G the high one, C the low one.
 __device__ __forceinline__ void occ4_block(const Block& b, u64 k, u64 cnt[4]) {
     const u64* c0 = (const u64*)&b.q[0];
-    int n[4] = {0, 0, 0, 0};
+    int nt = 0, nhi = 0, nlo = 0;
     int last = (int)((k >> 4) & 7);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         if (i > last) break;
         u32 w = word(b, i);
         if (i == last) w &= ~((1u << ((~k & 15) << 1)) - 1);
-        for (int c = 0; c < 4; ++c) n[c] += count_base(w, c);
+        u32 hi = w >> 1 & 0x55555555u, lo = w & 0x55555555u;
+        nt += __popc(hi & lo); nhi += __popc(hi); nlo += __popc(lo);
     }
-    n[0] -= (int)(~k & 15);  // the masked symbols count as A
-    for (int c = 0; c < 4; ++c) cnt[c] = c0[c] + n[c];
+    int n1 = nlo - nt, n2 = nhi - nt;
+    int n0 = 16 * (last + 1) - n1 - n2 - nt - (int)(~k & 15);  // the masked symbols count as A
+    cnt[0] = c0[0] + n0; cnt[1] = c0[1] + n1; cnt[2] = c0[2] + n2; cnt[3] = c0[3] + nt;
 }
 
 // bwt_occ4 at k and at l, with both blocks requested before either is counted
@@ -146,6 +149,7 @@ __device__ int smem1(const Fm& fm, int len, const unsigned char* q, int x, int m
                     any = 1;
                     last_start = i + 1;
                     if ((int)((u32)m.info - (u32)(m.info >> 32)) >= min_len) push(o, m);
+                    if (o.n > o.cap) return ret;  // out of room: the read is redone by collect_intv_warp
                 }
             } else if (nc == 0 || ok[c].x[2] != curr[nc - 1].x[2]) {
                 ok[c].info = p.info;
@@ -229,13 +233,13 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
 
     // first pass: all SMEMs
     int x = 0;
-    while (x < len) {
+    while (x < len && o.n <= o.cap) {
         if (q[x] < 4) x = smem1(fm, len, q, x, 1, min_seed_len, o, prev, curr);
         else ++x;
     }
     // second pass: MEMs inside a long SMEM
     int old_n = o.n < o.cap ? o.n : o.cap;
-    for (int k = 0; k < old_n; ++k) {
+    for (int k = 0; k < old_n && o.n <= o.cap; ++k) {
         Intv p = o.a[k];
         int start = (int)(p.info >> 32), end = (int)(u32)p.info;
         if (end - start < split_len || p.x[2] > (u64)split_width) continue;
@@ -244,7 +248,7 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
     // third pass: LAST-like
     if (max_mem_intv > 0) {
         x = 0;
-        while (x < len) {
+        while (x < len && o.n <= o.cap) {
             if (q[x] < 4) {
                 Intv m;
                 x = seed_strategy1(fm, len, q, x, min_seed_len, max_mem_intv, m);
@@ -252,8 +256,160 @@ extern "C" __global__ void collect_intv(const u32* bwt, u64 primary, const u64* 
             } else ++x;
         }
     }
-    count[t] = o.n;
+    count[t] = o.n;  // over cap: the read stopped early, collect_intv_warp redoes it
     if (o.n <= o.cap) sort_by_info(o);
+}
+
+// bwt_smem1 for one warp (lane-uniform result). The forward search runs in every lane; in the backward
+// search the lanes extend the intervals of prev 32 at a time, and the order-dependent steps of bwa (which
+// extensions are kept in curr, which match is output) come from warp votes. prev, curr: MAX_LEN + 1
+// intervals each, in this warp's shared memory; lane 0 writes o.
+__device__ int smem1_warp(const Fm& fm, int len, const unsigned char* q, int x, int min_intv, int min_len, Out& o,
+                          Intv* prev, Intv* curr) {
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    unsigned below = (1u << lane) - 1;
+    if (q[x] > 3) return x + 1;
+    if (min_intv < 1) min_intv = 1;
+    Intv ik, ok[4];
+    set_intv(fm, q[x], ik);
+    ik.info = x + 1;
+    int i, nc = 0, np;
+    for (i = x + 1; i < len; ++i) {  // forward search
+        if (q[i] < 4) {
+            int c = 3 - q[i];
+            extend(fm, ik, ok, 0);
+            if (ok[c].x[2] != ik.x[2]) {
+                if (lane == 0) curr[nc] = ik;
+                ++nc;
+                if (ok[c].x[2] < (u64)min_intv) break;
+            }
+            ik = ok[c];
+            ik.info = i + 1;
+        } else {
+            if (lane == 0) curr[nc] = ik;
+            ++nc;
+            break;
+        }
+    }
+    if (i == len) {
+        if (lane == 0) curr[nc] = ik;
+        ++nc;
+    }
+    __syncwarp();
+    for (int j = lane; j < nc >> 1; j += 32) { Intv t = curr[nc - 1 - j]; curr[nc - 1 - j] = curr[j]; curr[j] = t; }
+    __syncwarp();
+    int ret = (int)curr[0].info;
+    Intv* t = curr; curr = prev; prev = t; np = nc;
+
+    int seg = o.n, any = 0;
+    long long last_start = 0;
+    for (i = x - 1; i >= -1; --i) {  // backward search
+        int c = i < 0 ? -1 : q[i] < 4 ? q[i] : -1;
+        nc = 0;
+        int emit = -1;           // the first failing interval, when no extension was kept before it
+        bool have = false;       // an extension above min_intv before this chunk
+        u64 have_x2 = 0;         // its size: an extension is kept when its size differs from the one before
+        for (int j0 = 0; j0 < np; j0 += 32) {
+            int j = j0 + lane;
+            bool in = j < np, fail = in;
+            Intv okc;
+            okc.x[0] = okc.x[1] = okc.x[2] = okc.info = 0;
+            if (in && c >= 0) {
+                extend(fm, prev[j], ok, 1);
+                okc = ok[c];
+                fail = okc.x[2] < (u64)min_intv;
+            }
+            bool pass = in && !fail;
+            unsigned pm = __ballot_sync(FULL, pass), fmask = __ballot_sync(FULL, fail);
+            int pl = 31 - __clz(pm & below);  // the passing lane before this one, -1 if none
+            u64 px2 = __shfl_sync(FULL, okc.x[2], pl < 0 ? 0 : pl);
+            bool keep = pass && (pl >= 0 ? okc.x[2] != px2 : (!have || okc.x[2] != have_x2));
+            unsigned km = __ballot_sync(FULL, keep);
+            if (emit < 0 && nc == 0 && fmask) {
+                int f0 = __ffs(fmask) - 1;
+                if ((km & ((1u << f0) - 1)) == 0) emit = j0 + f0;
+            }
+            if (keep) {
+                okc.info = prev[j].info;
+                curr[nc + __popc(km & below)] = okc;
+            }
+            nc += __popc(km);
+            if (pm) { have = true; have_x2 = __shfl_sync(FULL, okc.x[2], 31 - __clz(pm)); }
+        }
+        if (emit >= 0 && (!any || i + 1 < last_start)) {  // skip contained matches
+            Intv m = prev[emit];
+            m.info |= (u64)(i + 1) << 32;
+            any = 1;
+            last_start = i + 1;
+            if ((int)((u32)m.info - (u32)(m.info >> 32)) >= min_len) {
+                if (lane == 0 && o.n < o.cap) o.a[o.n] = m;
+                ++o.n;
+            }
+        }
+        __syncwarp();
+        if (nc == 0) break;
+        t = curr; curr = prev; prev = t; np = nc;
+    }
+    if (o.n <= o.cap) {  // sorted by start
+        int n = o.n - seg;
+        for (int j = lane; j < n >> 1; j += 32) {
+            Intv v = o.a[seg + n - 1 - j]; o.a[seg + n - 1 - j] = o.a[seg + j]; o.a[seg + j] = v;
+        }
+    }
+    __syncwarp();
+    return ret;
+}
+
+// mem_collect_intv for the reads collect_intv ran out of room for, one warp per read (the backward searches
+// of repetitive reads hold many intervals). Intervals of read reads[w] go to out[w * cap : ...].
+extern "C" __global__ void collect_intv_warp(const u32* bwt, u64 primary, const u64* L2,
+                                             const unsigned char* seqs, const long long* off, const int* lens,
+                                             const int* reads, int n_reads, Intv* out, int cap, int* count,
+                                             int min_seed_len, int split_len, int split_width, int max_mem_intv) {
+    extern __shared__ __align__(16) unsigned char smem_iv[];
+    long long w = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (w >= n_reads) return;  // whole warps
+    Intv* prev = (Intv*)smem_iv + (threadIdx.x >> 5) * 2 * (MAX_LEN + 1);
+    Intv* curr = prev + MAX_LEN + 1;
+    int r = reads[w];
+    Fm fm;
+    fm.bwt = bwt; fm.primary = primary;
+    for (int i = 0; i < 5; ++i) fm.L2[i] = L2[i];
+    const unsigned char* q = seqs + off[r];
+    int len = lens[r];
+    Out o; o.a = out + w * cap; o.n = 0; o.cap = cap;
+    int x = 0;
+    while (x < len) {
+        if (q[x] < 4) x = smem1_warp(fm, len, q, x, 1, min_seed_len, o, prev, curr);
+        else ++x;
+    }
+    int old_n = o.n < o.cap ? o.n : o.cap;
+    for (int k = 0; k < old_n; ++k) {
+        Intv p = o.a[k];
+        int start = (int)(p.info >> 32), end = (int)(u32)p.info;
+        if (end - start < split_len || p.x[2] > (u64)split_width) continue;
+        smem1_warp(fm, len, q, (start + end) >> 1, (int)p.x[2] + 1, min_seed_len, o, prev, curr);
+    }
+    if (max_mem_intv > 0) {
+        x = 0;
+        while (x < len) {
+            if (q[x] < 4) {
+                Intv m;
+                x = seed_strategy1(fm, len, q, x, min_seed_len, max_mem_intv, m);
+                if (m.x[2] > 0) {
+                    if (lane == 0 && o.n < o.cap) o.a[o.n] = m;
+                    ++o.n;
+                }
+            } else ++x;
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        count[w] = o.n;
+        if (o.n <= o.cap) sort_by_info(o);
+    }
 }
 
 
