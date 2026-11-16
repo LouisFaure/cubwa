@@ -31,8 +31,10 @@ whole process tree; GPU memory the peak device memory in use.
 | `wgs5M` | cubwa (d61d888) | 124.5 s | 12.1 GiB | 34.0 GiB | 100% of 10,000,006 records |
 | `atac5M` | cubwa (46f6665) | 21.9 s | 1.5 GiB | 26.2 GiB | 100% of 10,000,208 records |
 | `wgs5M` | cubwa (46f6665) | 37.8 s | 1.5 GiB | 22.1 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (9ae366a) | 20.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (9ae366a) | 31.8 s | 1.5 GiB | 20.9 GiB | 100% of 10,000,006 records |
 
-cubwa (46f6665) is 2.4x faster than Parabricks on `atac5M` and 1.4x on
+cubwa (9ae366a) is 2.6x faster than Parabricks on `atac5M` and 1.6x on
 `wgs5M`, with less GPU and far less host memory. Wall times include loading
 the index (0.7 s, from the page cache) and assume the kernels are already
 compiled: a first run builds them, about 10 s per read-length bucket.
@@ -47,6 +49,16 @@ the GPU; buffers are sized from what each step needs and freed early (see
 On 1M WGS pairs the GPU time (5.9 s) splits into extension (26%), seeding
 (24%), the rescue Smith-Waterman (14%), pairing (6%), SA lookup (5%) and the
 rest below 4% each.
+
+What changed from 46f6665 to 9ae366a: in seed extension, the per-seed
+bookkeeping (seed order, containment tests, seed coverage) runs across the warp
+instead of on one lane, and each DP row runs in one pass. In seeding, the second
+pass (re-seeding inside long SMEMs) runs as separate jobs, one warp each, and
+the interval lists of the first pass take 16 bytes instead of 32. Per 667k WGS
+reads, extension went from 0.40 to 0.32 s and seeding from 0.47 to 0.20 s; on
+2M ATAC reads, from 0.54 to 0.28 s and from 0.29 to 0.18 s. On 1M WGS pairs
+(stages synchronised one by one) the longest steps are now mate rescue and
+pairing (1.6 s), extension (1.2 s), seeding and chaining (0.6 s each).
 
 \*Other jobs shared the CPUs during this run.
 
