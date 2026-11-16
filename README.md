@@ -7,19 +7,39 @@ cubwa ports bwa mem stage by stage to CUDA kernels driven from Python
 stage is checked against bwa itself: `tests/oracle/stages.c` compiles bwa's
 `bwamem.c` and prints its intermediate results.
 
+## Usage
+
+```bash
+cubwa mem -R '@RG\tID:s1\tSM:s1' ref.fa reads_R1.fq.gz reads_R2.fq.gz -o out.bam
+```
+
+`ref.fa` is a prefix of an index built by `bwa index`. The BAM holds the
+records of `bwa mem` 0.7.19 in input order (unsorted, as bwa writes them):
+`samtools view` of it equals bwa's SAM line for line. Run bwa with the same
+`-K` (default here 10,000,000) to compare: bwa estimates insert sizes per batch.
+
+From Python, `cubwa.mem.mem(index, r1, out, r2=...)`.
+
 ## Status
 
 | Stage | bwa function | Status |
 |---|---|---|
-| FASTQ batches | `bseq_read` | done, host side |
+| FASTQ batches | `bseq_read` | done (plain gzip, host inflate, GPU parsing) |
 | Index on the GPU | `bwa_idx_load` | done |
-| Seeding: SMEMs, re-seeding, LAST-like seeds | `mem_collect_intv` | done, matches bwa on test data and GRCh38 |
-| SA lookup, chaining | `mem_chain` | done, matches bwa on test data and GRCh38 |
-| Chain filtering | `mem_chain_flt`, `mem_flt_chained_seeds` | done for reads under ~700 bp (where bwa skips the seed SW), matches bwa |
-| Seed extension | `mem_chain2aln`, `ksw_extend2` | done, matches bwa on test data and GRCh38 |
-| Dedup, primary, MAPQ | `mem_sort_dedup_patch`, `mem_mark_primary_se` | |
-| Pairing, mate rescue | `mem_sam_pe`, `mem_matesw` | |
-| CIGAR, SAM/BAM | `mem_reg2aln`, `mem_aln2sam` | |
+| Seeding | `mem_collect_intv` | done |
+| SA lookup, chaining | `mem_chain` | done |
+| Chain filtering | `mem_chain_flt`, `mem_flt_chained_seeds` | done for reads under ~700 bp |
+| Seed extension | `mem_chain2aln`, `ksw_extend2` | done |
+| Dedup, patching | `mem_sort_dedup_patch` | done |
+| Primary hits, MAPQ, XA | `mem_mark_primary_se`, `mem_approx_mapq_se`, `mem_gen_alt` | done |
+| Insert sizes, mate rescue, pairing | `mem_pestat`, `mem_matesw` (`ksw_align2`), `mem_pair`, `mem_sam_pe` | done |
+| CIGAR, NM, MD, records | `mem_reg2aln` (`ksw_global2`), `mem_aln2sam` | done, written as BAM (BGZF by cubam) |
+
+Each stage is tested against bwa itself (`tests/oracle`), and the whole
+output against `bwa mem` on test data and on GRCh38 (real 10x ATAC pairs,
+real GEX reads, simulated WGS pairs): identical. Not done yet: ALT contigs
+(`pa:f` tag), reads of ~700 bp or more, options other than the defaults
+(`-K`, `-R` aside), FASTA input.
 
 ## Development
 

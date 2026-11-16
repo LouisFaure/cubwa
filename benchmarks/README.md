@@ -27,6 +27,14 @@ whole process tree; GPU memory the peak device memory in use.
 | `atac5M` | Parabricks 4.8.0 `fq2bam --align-only` | 52.5 s | 43.9 GiB | 37.5 GiB | 100% of 10,000,208 records, without `MQ` |
 | `wgs5M` | bwa 0.7.19, 6 threads | ~640 s\* | 5.3 GiB | | |
 | `wgs5M` | Parabricks 4.8.0 `fq2bam --align-only` | 51.6 s | 28.8 GiB | 37.5 GiB | 100% of 10,000,006 records, without `MQ` |
+| `atac5M` | cubwa (d61d888) | 113.8 s | 12.1 GiB | 43.8 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (d61d888) | 124.5 s | 12.1 GiB | 34.0 GiB | 100% of 10,000,006 records |
+
+cubwa is not faster than Parabricks yet. On 500k WGS pairs, `nsys` puts
+mate rescue (`pe_rescue`, the Smith-Waterman of `ksw_align2`, about 2.4
+calls of ~94k cells per pair counting the start pass) at 60% of the GPU
+time, then seeding (12%), extension (9%) and the CIGAR global alignments
+(10%); host work (FASTQ inflate, syncs, BGZF) adds the rest of the wall time.
 
 \*Other jobs shared the CPUs during this run.
 

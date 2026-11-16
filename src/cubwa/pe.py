@@ -130,8 +130,7 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     ref_cap = (span + max_len + 64 + 15) // 16 * 16
     pair_cap = int((cap.reshape(-1, 2).sum(axis=1)).max()) if n_pairs else 0
     seqbuf = (max_len + 16 + 15) // 16 * 16
-    per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * 2 * pair_cap + 4 * (2 * pair_cap + 4)
-    per_warp += 16 * pair_cap + 64
+    per_warp = 8 * ref_cap + ref_cap + 16 + seqbuf + REG_DTYPE.itemsize * pair_cap + 64
     per_warp = (per_warp + 15) // 16 * 16
     n_warps = max(2, min(MAX_WARPS, n_pairs + n_pairs % 2))
     wscratch = cp.empty(n_warps * per_warp, cp.uint8)
@@ -143,13 +142,15 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
     err = cp.zeros(1, cp.int32)
     ioo, foo, coef_fac = _out_opt(opt)
     ipe = cp.asarray([opt.pen_unpaired, opt.max_matesw, opt.max_chain_gap, 0], dtype=cp.int32)
-    if n_pairs:
-        _kernels.kernel("pe_finalize", max_len)(
+    ctg_off = cp.asarray([c.offset for c in index.contigs], dtype=cp.int64)
+    mat, iopt = cp.asarray(score_matrix(opt.a, opt.b)), _iopt(opt)
+    pes_gpu, pair_batch_gpu = cp.asarray(pes), cp.asarray(pair_batch)
+    if n_pairs:  # mate rescue: one warp per pair
+        _kernels.kernel("pe_rescue", max_len)(
             (n_warps // 2,),
             (64,),
             (
                 np.int32(n_pairs),
-                np.int64(batch.first_id // 2),
                 batch.codes,
                 batch.offsets,
                 batch.lengths,
@@ -157,15 +158,15 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
                 rr.count,
                 cap,
                 rr.regs,
-                cp.asarray(pes),
-                cp.asarray(pair_batch),
+                pes_gpu,
+                pair_batch_gpu,
                 index.pac,
                 np.int64(index.l_pac),
-                cp.asarray([c.offset for c in index.contigs], dtype=cp.int64),
+                ctg_off,
                 cp.asarray([c.length for c in index.contigs], dtype=cp.int64),
                 np.int32(len(index.contigs)),
-                cp.asarray(score_matrix(opt.a, opt.b)),
-                _iopt(opt),
+                mat,
+                iopt,
                 ioo,
                 foo,
                 coef_fac,
@@ -174,11 +175,42 @@ def pe_jobs(index: BwaIndex, batch, rr: ReadRegions, pes, pair_batch, opt: MemOp
                 wscratch,
                 np.int64(per_warp),
                 np.int32(ref_cap),
+                err,
+            ),
+        )
+    del wscratch
+    # the rest, one thread per pair: scratch for mark primary, XA counts, mem_pair's list
+    n_pair_regs = rr.count.reshape(-1, 2).sum(axis=1).astype(cp.int64)
+    pair_bytes = (4 * (2 * n_pair_regs + 4) + 16 * n_pair_regs + 15) // 16 * 16
+    sstart = cp.zeros(n_pairs + 1, cp.int64)
+    cp.cumsum(pair_bytes, out=sstart[1:])
+    scratch = cp.empty(max(int(sstart[-1]), 16), cp.uint8)
+    if n_pairs:
+        _kernels.kernel("pe_pair", max_len)(
+            ((n_pairs + THREADS - 1) // THREADS,),
+            (THREADS,),
+            (
+                np.int32(n_pairs),
+                np.int64(batch.first_id // 2),
+                rr.start,
+                rr.count,
+                rr.regs,
+                pes_gpu,
+                pair_batch_gpu,
+                np.int64(index.l_pac),
+                ctg_off,
+                mat,
+                iopt,
+                ioo,
+                foo,
+                coef_fac,
+                ipe,
+                scratch,
+                sstart,
                 jroom,
                 jobs,
                 n_jobs,
                 n_rec,
-                err,
             ),
         )
     if int(err[0]):
