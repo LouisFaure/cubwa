@@ -1049,6 +1049,158 @@ struct WarpDp {           // this warp's shared memory
     signed char* qp;      // query profile: the score of each query base against reference base t at t * MAX_LEN
 };
 
+// A row of ksw_extend2_warp past 32 columns: lane l runs the columns [beg + l * C, ...) in order. F comes from a
+// max-plus prefix scan of the lanes' maxima of T(k) + k * e_ins.
+__device__ __forceinline__ void ext_row_any(int C, int beg, int end, const signed char* qrow, int q_step, int* eh_h,
+                                            int* eh_e, int oe_ins, int oe_del, int e_ins, int e_del, int h1_0,
+                                            int* _h_last, int* _m, int* _mj, int* _first_nz, int* _last_nz) {
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    int h_last, m, mj, first_nz, last_nz;
+    int a = beg + lane * C, b = a + C < end ? a + C : end;
+    int incl = NEG;  // max of T(k) + k * e_ins over the lane's columns
+#pragma unroll 1
+    for (int j = a; j < b; ++j) {
+        int eh = eh_h[j];
+        int M = eh ? eh + qrow[q_step * j] : 0;
+        int T = M - oe_ins;
+        T = T > 0 ? T : 0;
+        int v = T + j * e_ins;
+        incl = incl > v ? incl : v;
+    }
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int v = __shfl_up_sync(FULL, incl, d);
+        if (lane >= d) incl = incl > v ? incl : v;
+    }
+    int P = __shfl_up_sync(FULL, incl, 1);
+    if (lane == 0) P = NEG;
+    int f = P == NEG ? 0 : P - (a - 1) * e_ins;  // F(i, a)
+    int hprev = 0, key = -1, fz = end, lz = -1, e_a = 0;
+#pragma unroll 1
+    for (int j = a; j < b; ++j) {
+        int eh = eh_h[j], ee = eh_e[j];
+        int M = eh ? eh + qrow[q_step * j] : 0;
+        int h = M > ee ? M : ee;
+        h = h > f ? h : f;
+        int t = M - oe_del;
+        t = t > 0 ? t : 0;
+        int e = ee - e_del;
+        e = e > t ? e : t;
+        eh_e[j] = e;  // E(i + 1, j)
+        if (j > a) {
+            eh_h[j] = hprev;  // eh[j].h becomes H(i, j - 1)
+            if (hprev | e) {
+                fz = fz < j ? fz : j;
+                lz = j;
+            }
+        } else e_a = e;
+        int k = h << 10 | j;  // the max, then the last column holding it
+        key = key > k ? key : k;
+        t = M - oe_ins;
+        t = t > 0 ? t : 0;
+        f -= e_ins;
+        f = f > t ? f : t;
+        hprev = h;
+    }
+    int hp = __shfl_up_sync(FULL, hprev, 1);  // H(i, a - 1)
+    if (lane == 0) hp = h1_0;
+    if (a < b) {
+        eh_h[a] = hp;
+        if (hp | e_a) {
+            fz = a;
+            lz = lz > a ? lz : a;
+        }
+    }
+    key = __reduce_max_sync(FULL, key);
+    first_nz = __reduce_min_sync(FULL, fz);
+    last_nz = __reduce_max_sync(FULL, lz);
+    unsigned own = __ballot_sync(FULL, a < b && b == end);  // the lane holding column end - 1
+    h_last = __shfl_sync(FULL, hprev, __ffs(own) - 1);
+    m = key < 0 ? 0 : key >> 10;
+    mj = key < 0 ? -1 : (key & 1023);
+
+    *_h_last = h_last; *_m = m; *_mj = mj; *_first_nz = first_nz; *_last_nz = last_nz;
+}
+
+// ext_row_any for C = CC known at compile time: the loops unroll, the loads of a lane's columns issue together,
+// and M stays in registers between the two passes
+template <int CC>
+__device__ __forceinline__ void ext_row(int beg, int end, const signed char* qrow, int q_step, int* eh_h, int* eh_e,
+                                        int oe_ins, int oe_del, int e_ins, int e_del, int h1_0, int* _h_last, int* _m,
+                                        int* _mj, int* _first_nz, int* _last_nz) {
+    const unsigned FULL = 0xffffffffu;
+    int lane = threadIdx.x & 31;
+    int a = beg + lane * CC, b = a + CC < end ? a + CC : end;
+    int Mv[CC], Ev[CC];
+    int incl = NEG;  // max of T(k) + k * e_ins over the lane's columns
+#pragma unroll
+    for (int c = 0; c < CC; ++c) {
+        int j = a + c;
+        int eh = 0, ee = 0, q = 0;
+        if (j < b) { eh = eh_h[j]; ee = eh_e[j]; q = qrow[q_step * j]; }
+        int M = eh ? eh + q : 0;
+        Mv[c] = M; Ev[c] = ee;
+        int T = M - oe_ins;
+        T = T > 0 ? T : 0;
+        int v = j < b ? T + j * e_ins : NEG;
+        incl = incl > v ? incl : v;
+    }
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int v = __shfl_up_sync(FULL, incl, d);
+        if (lane >= d) incl = incl > v ? incl : v;
+    }
+    int P = __shfl_up_sync(FULL, incl, 1);
+    if (lane == 0) P = NEG;
+    int f = P == NEG ? 0 : P - (a - 1) * e_ins;  // F(i, a)
+    int hprev = 0, key = -1, fz = end, lz = -1, e_a = 0;
+#pragma unroll
+    for (int c = 0; c < CC; ++c) {
+        int j = a + c;
+        if (j < b) {
+            int ee = Ev[c], M = Mv[c];
+            int h = M > ee ? M : ee;
+            h = h > f ? h : f;
+            int t = M - oe_del;
+            t = t > 0 ? t : 0;
+            int e = ee - e_del;
+            e = e > t ? e : t;
+            eh_e[j] = e;  // E(i + 1, j)
+            if (c > 0) {
+                eh_h[j] = hprev;  // eh[j].h becomes H(i, j - 1)
+                if (hprev | e) {
+                    fz = fz < j ? fz : j;
+                    lz = j;
+                }
+            } else e_a = e;
+            int k = h << 10 | j;  // the max, then the last column holding it
+            key = key > k ? key : k;
+            t = M - oe_ins;
+            t = t > 0 ? t : 0;
+            f -= e_ins;
+            f = f > t ? f : t;
+            hprev = h;
+        }
+    }
+    int hp = __shfl_up_sync(FULL, hprev, 1);  // H(i, a - 1)
+    if (lane == 0) hp = h1_0;
+    if (a < b) {
+        eh_h[a] = hp;
+        if (hp | e_a) {
+            fz = a;
+            lz = lz > a ? lz : a;
+        }
+    }
+    key = __reduce_max_sync(FULL, key);
+    *_first_nz = __reduce_min_sync(FULL, fz);
+    *_last_nz = __reduce_max_sync(FULL, lz);
+    unsigned own = __ballot_sync(FULL, a < b && b == end);  // the lane holding column end - 1
+    *_h_last = __shfl_sync(FULL, hprev, __ffs(own) - 1);
+    *_m = key < 0 ? 0 : key >> 10;
+    *_mj = key < 0 ? -1 : (key & 1023);
+}
+
 // qp: the query profile of the read (WarpDp.qp); the query of the DP is read position q0 + q_step * j.
 // mat_max: the largest score of the matrix.
 __device__ int ksw_extend2_warp(int qlen, int q0, int q_step, int tlen, const unsigned char* pac, long long l_pac,
@@ -1139,70 +1291,22 @@ __device__ int ksw_extend2_warp(int qlen, int q0, int q_step, int tlen, const un
             m = key < 0 ? 0 : key >> 10;
             mj = key < 0 ? -1 : (key & 1023);
         } else if (beg < end) {
-            // each lane runs the columns [a, b), C of them, in order
+            // each lane runs the columns [a, b), C of them, in order; the row is compiled for each C
             int C = (end - beg + 31) >> 5;
-            int a = beg + lane * C, b = a + C < end ? a + C : end;
-            int incl = NEG;  // max of T(k) + k * e_ins over the lane's columns
-#pragma unroll 1
-            for (int j = a; j < b; ++j) {
-                int eh = eh_h[j];
-                int M = eh ? eh + qrow[q_step * j] : 0;
-                int T = M - oe_ins;
-                T = T > 0 ? T : 0;
-                int v = T + j * e_ins;
-                incl = incl > v ? incl : v;
+#define EXT_ROW(CC) ext_row<CC>(beg, end, qrow, q_step, eh_h, eh_e, oe_ins, oe_del, e_ins, e_del, h1_0, &h_last, \
+                                &m, &mj, &first_nz, &last_nz)
+            switch (C) {
+            case 2: EXT_ROW(2); break;
+            case 3: EXT_ROW(3); break;
+            case 4: EXT_ROW(4); break;
+            case 5: EXT_ROW(5); break;
+            case 6: EXT_ROW(6); break;
+            case 7: EXT_ROW(7); break;
+            case 8: EXT_ROW(8); break;
+            default: ext_row_any(C, beg, end, qrow, q_step, eh_h, eh_e, oe_ins, oe_del, e_ins, e_del, h1_0, &h_last,
+                                 &m, &mj, &first_nz, &last_nz);
             }
-#pragma unroll
-            for (int d = 1; d < 32; d <<= 1) {
-                int v = __shfl_up_sync(FULL, incl, d);
-                if (lane >= d) incl = incl > v ? incl : v;
-            }
-            int P = __shfl_up_sync(FULL, incl, 1);
-            if (lane == 0) P = NEG;
-            int f = P == NEG ? 0 : P - (a - 1) * e_ins;  // F(i, a)
-            int hprev = 0, key = -1, fz = end, lz = -1, e_a = 0;
-#pragma unroll 1
-            for (int j = a; j < b; ++j) {
-                int eh = eh_h[j], ee = eh_e[j];
-                int M = eh ? eh + qrow[q_step * j] : 0;
-                int h = M > ee ? M : ee;
-                h = h > f ? h : f;
-                int t = M - oe_del;
-                t = t > 0 ? t : 0;
-                int e = ee - e_del;
-                e = e > t ? e : t;
-                eh_e[j] = e;  // E(i + 1, j)
-                if (j > a) {
-                    eh_h[j] = hprev;  // eh[j].h becomes H(i, j - 1)
-                    if (hprev | e) {
-                        fz = fz < j ? fz : j;
-                        lz = j;
-                    }
-                } else e_a = e;
-                int k = h << 10 | j;  // the max, then the last column holding it
-                key = key > k ? key : k;
-                t = M - oe_ins;
-                t = t > 0 ? t : 0;
-                f -= e_ins;
-                f = f > t ? f : t;
-                hprev = h;
-            }
-            int hp = __shfl_up_sync(FULL, hprev, 1);  // H(i, a - 1)
-            if (lane == 0) hp = h1_0;
-            if (a < b) {
-                eh_h[a] = hp;
-                if (hp | e_a) {
-                    fz = a;
-                    lz = lz > a ? lz : a;
-                }
-            }
-            key = __reduce_max_sync(FULL, key);
-            first_nz = __reduce_min_sync(FULL, fz);
-            last_nz = __reduce_max_sync(FULL, lz);
-            unsigned own = __ballot_sync(FULL, a < b && b == end);  // the lane holding column end - 1
-            h_last = __shfl_sync(FULL, hprev, __ffs(own) - 1);
-            m = key < 0 ? 0 : key >> 10;
-            mj = key < 0 ? -1 : (key & 1023);
+#undef EXT_ROW
         }
         __syncwarp();
         if (lane == 0) { eh_h[end] = h_last; eh_e[end] = 0; }
