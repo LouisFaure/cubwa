@@ -2,8 +2,9 @@
 
 Run as a script by :mod:`cubwa.fastq` (not imported): the parent's main thread
 keeps the GIL busy launching kernels, and a host thread there would inflate at a
-fraction of its speed. Arguments: the descriptor of the input, opened by the
-parent (a file, a pipe or standard input), the descriptor of a shared file that
+fraction of its speed. Arguments: the input, either the descriptor the parent
+opened (a file, a pipe or standard input) or an http, https or ftp URL that
+this process downloads, the descriptor of a shared file that
 holds ``n_slots`` slots of ``slot_bytes``, ``n_slots`` and ``slot_bytes``. The process fills free slots in
 file order and writes ``"slot nbytes"`` lines to stdout (``"-1 0"`` at the end of
 the file); the parent writes the number of a slot back on stdin once it has
@@ -36,9 +37,21 @@ class _Prefixed(io.RawIOBase):
         return self.f.readinto(b)
 
 
-def _open(fd: int):
+URL_SCHEMES = ("http://", "https://", "ftp://")
+TIMEOUT = 120  # seconds without data before a download fails
+
+
+def _source(arg: str):
+    if arg.startswith(URL_SCHEMES):
+        from urllib.request import urlopen
+
+        return io.BufferedReader(urlopen(arg, timeout=TIMEOUT), 1 << 20)
+    return os.fdopen(int(arg), "rb", buffering=1 << 20)
+
+
+def _open(arg: str):
     """The input, inflated when it starts as gzip does (whatever its name)."""
-    f = os.fdopen(fd, "rb", buffering=1 << 20)
+    f = _source(arg)
     head = f.read(2)
     if head != GZIP_MAGIC:
         return io.BufferedReader(_Prefixed(head, f), 1 << 20)
@@ -54,12 +67,13 @@ def _open(fd: int):
 
 
 def main() -> None:
-    fd_in, fd, n_slots, slot_bytes = (int(x) for x in sys.argv[1:5])
+    source = sys.argv[1]
+    fd, n_slots, slot_bytes = (int(x) for x in sys.argv[2:5])
     mm = mmap.mmap(fd, n_slots * slot_bytes)
     mv = memoryview(mm)
     free = list(range(n_slots))
     out = sys.stdout
-    with _open(fd_in) as f:
+    with _open(source) as f:
         while True:
             slot = free.pop(0) if free else int(sys.stdin.readline())
             base = slot * slot_bytes

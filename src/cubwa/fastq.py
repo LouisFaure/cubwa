@@ -8,8 +8,9 @@ once a batch holds at least ``chunk_size`` bases and an even number of reads.
 With two files, mates alternate in the batch (read 1, read 2, ...).
 
 Only 4-line FASTQ records are read, as written by Illumina software and the
-SRA Toolkit. The input may be a pipe or standard input ("-"); gzip is told
-from its first bytes, not from the file name.
+SRA Toolkit. The input may be a pipe, standard input ("-"), or an http, https
+or ftp URL, downloaded as it is read; gzip is told from its first bytes, not
+from the file name.
 """
 
 from __future__ import annotations
@@ -190,11 +191,15 @@ class _Inflater:
 
         if self.proc is not None:
             return self
-        # Opened here and handed to the process: a pipe such as <(fasterq-dump ...) is a descriptor of this one
-        fd_in = os.dup(sys.stdin.fileno()) if self.path == "-" else os.open(self.path, os.O_RDONLY)
-        if stat.S_ISDIR(os.fstat(fd_in).st_mode):
-            os.close(fd_in)
-            raise IsADirectoryError(self.path)
+        # A URL is downloaded by the process; anything else is opened here and handed to it, as a pipe such
+        # as <(fasterq-dump ...) is a descriptor of this process
+        url = self.path.startswith(("http://", "https://", "ftp://"))
+        fd_in = -1
+        if not url:
+            fd_in = os.dup(sys.stdin.fileno()) if self.path == "-" else os.open(self.path, os.O_RDONLY)
+            if stat.S_ISDIR(os.fstat(fd_in).st_mode):
+                os.close(fd_in)
+                raise IsADirectoryError(self.path)
         size = self.n_slots * self.chunk_bytes
         shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
         with tempfile.TemporaryFile(dir=shm) as f:  # unlinked: gone once both processes close it
@@ -202,18 +207,20 @@ class _Inflater:
             os.ftruncate(fd, size)
             self.mm = mmap.mmap(fd, size)
             script = str(Path(__file__).with_name("_inflate.py"))
-            args = [sys.executable, script, str(fd_in), str(fd), str(self.n_slots), str(self.chunk_bytes)]
+            source = self.path if url else str(fd_in)
+            args = [sys.executable, script, source, str(fd), str(self.n_slots), str(self.chunk_bytes)]
             try:
                 self.proc = subprocess.Popen(
                     args,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    pass_fds=(fd, fd_in),
+                    pass_fds=(fd,) if url else (fd, fd_in),
                     text=True,
                 )
             finally:
-                os.close(fd_in)
+                if not url:
+                    os.close(fd_in)
         self.host = np.frombuffer(self.mm, np.uint8)
         self.pinned = False
         return self

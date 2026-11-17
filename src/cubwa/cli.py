@@ -41,7 +41,10 @@ def build_parser() -> argparse.ArgumentParser:
         "records of bwa mem 0.7.19, and write them as BAM in input order.",
     )
     m.add_argument("index", help="prefix of an index built by bwa index")
-    m.add_argument("reads1", help="FASTQ of the reads, or of read 1: a file, a pipe, or - for standard input")
+    m.add_argument(
+        "reads1",
+        help="FASTQ of the reads, or of read 1: a file, a pipe, an http, https or ftp URL, or - for standard input",
+    )
     m.add_argument("reads2", nargs="?", help="FASTQ of read 2, for pairs")
     m.add_argument("-o", "--output", required=True, help="BAM file to write")
     m.add_argument("-R", metavar="STR", help=r"read group header line such as '@RG\tID:foo\tSM:bar'")

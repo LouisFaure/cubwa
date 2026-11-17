@@ -139,3 +139,18 @@ def test_interleaved_rejects_single_reads(tmp_path, recs, match):
     fq.write_bytes(recs)
     with pytest.raises(ValueError, match=match):
         list(read_batches(fq, interleaved=True))
+
+
+def test_url(tmp_path):
+    """An http URL is downloaded as it is read, as ffq's links to ENA are."""
+    import functools
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(DATA))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/{R1.name}"
+        try:
+            same_batches(read_batches(url, chunk_size=100_000), ref.read_batches(R1, chunk_size=100_000))
+        finally:
+            server.shutdown()

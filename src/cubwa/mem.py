@@ -49,8 +49,8 @@ def mem(
         Prefix of an index built by ``bwa index``, or an index already loaded with
         :meth:`BwaIndex.load <cubwa.index.BwaIndex.load>`, to align several samples without loading it again.
     r1
-        FASTQ file of the reads, or of read 1 (gzipped or not). A pipe works too, and ``"-"`` reads standard
-        input.
+        FASTQ file of the reads, or of read 1 (gzipped or not). A pipe works too, ``"-"`` reads standard
+        input, and an http, https or ftp URL is downloaded as it is read.
     out
         BAM file to write. The records are those of ``bwa mem`` 0.7.19, in input order.
     r2

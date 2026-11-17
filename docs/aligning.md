@@ -38,40 +38,41 @@ See {doc}`api` for the parameters.
 ::::
 
 The first argument is the prefix of a bwa index (see {doc}`install`). The
-reads are FASTQ, gzipped or not: files, pipes, or standard input (`-`).
+reads are FASTQ, gzipped or not: files, pipes, standard input (`-`), or
+http, https and ftp URLs.
 With two files, the reads of the second are the mates of those of the
 first, in the same order. With `-p`, as with bwa, one file holds the pairs,
 each read followed by its mate with the same name.
 
 ## Reads from SRA
 
-cubwa reads FASTQ from pipes, so a run can be aligned while it downloads,
-with no FASTQ on disk. The recommended way is to find the FASTQ files of
-the run on ENA with [ffq](https://github.com/pachterlab/ffq), and stream
-them with `curl`:
+cubwa reads FASTQ from pipes and URLs, so a run can be aligned while it
+downloads, with no FASTQ on disk.
+
+The recommended way is to download the run with the SRA Toolkit, and let
+`fasterq-dump` stream its pairs interleaved, for `-p`. Run `prefetch`
+first: `fasterq-dump` then reads the run from disk, run from the same
+directory, instead of reading it over the network.
 
 ```bash
-ffq --ftp ERR194147 | jq -r '.[] | select(.filetype == "fastq") | .url'
-# .../ERR194147.fastq.gz    reads without a mate, if any
-# .../ERR194147_1.fastq.gz
-# .../ERR194147_2.fastq.gz
-
-ENA=ftp://ftp.sra.ebi.ac.uk/vol1/fastq/ERR194/ERR194147
-cubwa mem GRCh38/genome.fa \
-    <(curl -s $ENA/ERR194147_1.fastq.gz) \
-    <(curl -s $ENA/ERR194147_2.fastq.gz) -o ERR194147.bam
+prefetch SRR123
+cubwa mem -p GRCh38/genome.fa \
+    <(fasterq-dump --split-spot --stdout SRR123) -o SRR123.bam
 ```
 
-A download cut short stops cubwa with an error, as the gzip stream ends
-early. To align a run more than once, or one that ENA does not have,
-download it first with the SRA Toolkit:
+Without the SRA Toolkit, [ffq](https://github.com/pachterlab/ffq) finds
+the FASTQ files of a run on ENA, and cubwa downloads them (http, https and
+ftp URLs) as it reads them:
 
 ```bash
-prefetch ERR194147
-fasterq-dump --split-3 ERR194147 -O fq/
-cubwa mem GRCh38/genome.fa fq/ERR194147_1.fastq fq/ERR194147_2.fastq \
-    -o ERR194147.bam
+cubwa mem GRCh38/genome.fa -o ERR194147.bam $(ffq --ftp ERR194147 \
+    | jq -r '.[] | select(.filename | test("_[12].fastq.gz$")) | .url')
 ```
+
+The `jq` filter keeps the two files of the mates, `_1` and `_2`: ENA may
+also list a file of reads without a mate, and the files as submitted. A
+download cut short stops cubwa with an error, as the gzip stream ends
+early.
 
 ## Output
 
