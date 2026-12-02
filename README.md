@@ -8,11 +8,11 @@ instrumented `bwa` oracle (`tests/oracle`) so that every alignment, tag (`NM`, `
 — ~35× faster than 6-thread `bwa` and 2.7–5.3× faster end-to-end than NVIDIA Parabricks 4.8 `fq2bam`, with half the
 GPU memory and a fraction of the host RAM.
 
-Instead of SAM text, cubwa writes BGZF-compressed BAM directly on the GPU (via
-[cubam](https://github.com/LouisFaure/cubam), ready for GPU `cubam sort` and `cubam markdup`), can call sorted
-10x scATAC / Multiome `fragments.tsv.gz` and `cellsnp-lite` allele counts directly from raw FASTQs without writing a
-BAM (`--fragments`, `--snp-sites` / `--snp-out`), accepts `https://` alongside `http://`, `ftp://`, pipes, and local
-FASTQ files, and fits on smaller GPUs down to ~8.5 GiB of VRAM via `--group` without changing the output.
+On top of `bwa mem` 0.7.19, cubwa writes BGZF-compressed BAM directly on the GPU (via
+[cubam](https://github.com/LouisFaure/cubam)) and adds GPU-native extensions for single-cell and DNA workflows:
+sorted 10x scATAC / Multiome `fragments.tsv.gz` and `cellsnp-lite` allele counts straight from raw FASTQs without
+writing a BAM (`--fragments`, `--snp-sites`), direct FASTQ/URL streaming, and low-VRAM execution down to ~8.5 GiB via
+`--group` without changing alignment output.
 
 ## Speed
 
@@ -91,8 +91,9 @@ for s in ["s1", "s2"]:
         rg_line=f"@RG\tID:{s}\tSM:{s}")
 ```
 
-## Matching `bwa mem` 0.7.19
+## bwa compatibility & extensions
 
+### bwa mem 0.7.19 baseline
 cubwa ports the full `bwa mem` 0.7.19 pipeline — three-pass SMEM seeding (`mem_collect_intv`), SA lookup and `kbtree`
 chaining (`mem_chain`), chain filtering (`mem_chain_flt`), banded seed extension (`mem_chain2aln`, `ksw_extend2`),
 deduplication and patching (`mem_sort_dedup_patch`), per-batch insert-size estimation (`mem_pestat`), exact 16-lane
@@ -104,9 +105,23 @@ Because `bwa mem` estimates paired-end insert sizes per batch (`-K`, default 10,
 `-K` it scales with the thread count), run `bwa mem` with the same `-K` when comparing outputs. See
 [docs/matching.md](docs/matching.md) for oracle testing and details.
 
-### Differences & not supported yet
-- **BAM output only:** writes BGZF-compressed BAM to `-o` (`--level`, default 2) instead of SAM to stdout (omitting
-  the BGZF EOF block on error so `samtools quickcheck` flags truncated files).
+### Additions beyond bwa
+- **Sorted 10x scATAC / Multiome fragments while aligning (`--barcode-fastq`, `--fragments`):** writes Cell Ranger
+  ARC-compatible, Tn5-shifted (+4 / −5 bp), `samtools markdup`-deduplicated `fragments.tsv.gz` directly from raw
+  FASTQs without writing or sorting a BAM (ready for `tabix -p bed`). With `--barcode-whitelist`, cubwa auto-detects
+  reverse-complement orientation and the 8 bp spacer of 24 bp Multiome ATAC `R2` reads and resolves 1-mismatch
+  barcodes globally. See [docs/aligning.md](docs/aligning.md).
+- **Per-cell and bulk allele counts while aligning (`--snp-sites`, `--snp-out`):** writes `cellsnp-lite` 1.2.3
+  outputs (`cellSNP.base.vcf`, `cellSNP.samples.tsv`, `cellSNP.tag.{AD,DP,OTH}.mtx`) directly during alignment with
+  in-place `samtools markdup` deduplication and no BAM written — ready for `vireo`, `numbat`, and similar tools, and
+  runnable in the same pass as `--fragments`.
+- **Direct BAM output with optional `CB:Z:` tags (`-o`, `--level`):** writes BGZF-compressed BAM directly instead of
+  SAM text (omitting the BGZF EOF block on error so `samtools quickcheck` flags truncated files), attaching matched
+  `CB:Z:` tags when `--barcode-fastq` is given.
+- **GPU memory & streaming controls:** `--group` VRAM scaling without changing `-K` batches, native
+  gzip/pipe/`http`/`https`/`ftp` streaming, and resident `BwaIndex.load()` reuse across samples in Python.
+
+### Not supported yet
 - **Reads of ~700 bp or more (and `-W`):** `mem_flt_chained_seeds` (`ksw_align2` seed rescoring) is not ported yet;
   chain filtering is exact for reads under ~700 bp.
 - **ALT contig `pa:f` tag:** `.alt` files are read (`@SQ ... AH:*` and ALT scoring/XA limits), but `pa:f` is not
