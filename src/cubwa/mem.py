@@ -1,4 +1,4 @@
-"""``bwa mem`` on the GPU: reads to BAM (and optional ATAC fragments), stage by stage."""
+"""``bwa mem`` on the GPU: reads to BAM, ATAC fragments, and ``cellsnp-lite`` allele counts."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 
+from .alleles import AlleleCollector, AlleleStats
 from .bamout import BamWriter
 from .barcodes import BarcodeMatcher
 from .chain import chain_reads, filter_chains
@@ -18,6 +19,18 @@ from .options import MemOptions
 from .output import bam_header, bam_records, reg2aln, sam_header, se_jobs
 from .pe import pe_jobs, pestat
 from .seeds import collect_intervals
+
+
+def _rg_sample(rg_line: str | None) -> str:
+    if not rg_line:
+        return "sample"
+    for field in rg_line.replace("\\t", "\t").split("\t"):
+        if field.startswith("SM:") and len(field) > 3:
+            return field[3:]
+    for field in rg_line.replace("\\t", "\t").split("\t"):
+        if field.startswith("ID:") and len(field) > 3:
+            return field[3:]
+    return "sample"
 
 
 def align_regions(index: BwaIndex, batch, opt: MemOptions):
@@ -59,8 +72,17 @@ def mem(
     frag_min_length: int = 1,
     keep_chroms: Sequence[str] | None = None,
     drop_chroms: Sequence[str] = (),
-) -> FragmentStats | None:
-    """Align reads (paired when r2 is given, or interleaved) and write a BAM file and/or ATAC fragments.
+    snp_sites: str | Path | None = None,
+    snp_out: str | Path | None = None,
+    snp_barcodes: str | Path | list[str] | None = None,
+    snp_min_mapq: int = 20,
+    snp_min_len: int = 30,
+    snp_min_count: int = 20,
+    snp_min_maf: float = 0.0,
+    snp_no_orphan: bool = True,
+    snp_dedup: bool = True,
+) -> FragmentStats | AlleleStats | tuple[FragmentStats, AlleleStats] | None:
+    """Align reads (paired when r2 is given, or interleaved) and write BAM, ATAC fragments, and/or allele counts.
 
     Parameters
     ----------
@@ -71,8 +93,8 @@ def mem(
         FASTQ file of the reads, or of read 1 (gzipped or not). A pipe works too, ``"-"`` reads standard
         input, and an http, https or ftp URL is downloaded as it is read.
     out
-        BAM file to write, or ``None`` when only ``fragments`` is requested. The records are those of
-        ``bwa mem`` 0.7.19, in input order (plus ``CB:Z:`` tags when ``barcode_fastq`` is given).
+        BAM file to write, or ``None`` when only ``fragments`` and/or ``snp_out`` is requested. The records are
+        those of ``bwa mem`` 0.7.19, in input order (plus ``CB:Z:`` tags when ``barcode_fastq`` is given).
     r2
         FASTQ file of read 2, for pairs.
     opt
@@ -107,12 +129,29 @@ def mem(
         Fragment calling rules (defaults match Cell Ranger ARC 2.0.2 / ``cubam fragments``).
     keep_chroms, drop_chroms
         Contig include/exclude lists for fragment calling.
+    snp_sites, snp_out
+        VCF of known SNP sites (plain or gzipped) and output directory for ``cellsnp-lite`` 1.2.3 files
+        (``cellSNP.base.vcf``, ``cellSNP.samples.tsv``, ``cellSNP.tag.{AD,DP,OTH}.mtx``). Per-cell when
+        ``barcode_fastq`` is given, single-sample bulk otherwise.
+    snp_barcodes
+        Optional list/file of cell barcodes for allele counting, in output column order. Without it, every
+        barcode with a counted hit at a site is emitted in sorted order.
+    snp_min_mapq, snp_min_len, snp_min_count, snp_min_maf, snp_no_orphan, snp_dedup
+        ``cellsnp-lite`` read/site filters and ``samtools markdup`` duplicate exclusion (default ``True``).
+
+    Returns
+    -------
+    ``FragmentStats`` when only ``fragments`` is requested, ``AlleleStats`` when only ``snp_out`` is requested,
+    ``(FragmentStats, AlleleStats)`` when both are requested, or ``None`` for BAM-only runs.
     """
     import cupy as cp
 
     opt = opt or MemOptions()
-    if out is None and fragments is None:
-        raise ValueError("give an output BAM (out / -o) or fragments (--fragments), or both")
+    want_snp = snp_sites is not None or snp_out is not None
+    if want_snp and (snp_sites is None or snp_out is None):
+        raise ValueError("snp_sites (--snp-sites) and snp_out (--snp-out) must be given together")
+    if out is None and fragments is None and not want_snp:
+        raise ValueError("give an output BAM (out / -o), fragments (--fragments), or allele counts (--snp-out)")
     if interleaved and r2 is not None:
         raise ValueError("interleaved pairs come in one file: give r2 or interleaved, not both")
     paired = r2 is not None or interleaved
@@ -122,6 +161,8 @@ def mem(
         raise ValueError("fragments require barcode_fastq (--barcode-fastq)")
     if barcode_whitelist is not None and barcode_fastq is None:
         raise ValueError("barcode_whitelist requires barcode_fastq (--barcode-fastq)")
+    if snp_barcodes is not None and barcode_fastq is None:
+        raise ValueError("snp_barcodes (--snp-barcodes) requires barcode_fastq (--barcode-fastq)")
     if interleaved and barcode_fastq is not None:
         raise ValueError("interleaved pairs (-p) cannot be combined with barcode_fastq")
 
@@ -163,6 +204,23 @@ def mem(
         if fragments is not None
         else None
     )
+    alleles = (
+        AlleleCollector(
+            index,
+            snp_sites,
+            matcher,
+            barcodes=snp_barcodes,
+            sample_name=_rg_sample(rg_line),
+            min_mapq=snp_min_mapq,
+            min_len=snp_min_len,
+            min_count=snp_min_count,
+            min_maf=snp_min_maf,
+            no_orphan=snp_no_orphan,
+            dedup=snp_dedup,
+        )
+        if want_snp
+        else None
+    )
     ctx = BamWriter(out, level=level) if out is not None else contextlib.nullcontext()
     with ctx as w:
         if w is not None:
@@ -186,6 +244,8 @@ def mem(
             al = reg2aln(index, b.codes, b.offsets, b.lengths, jb, opt)
             if collector is not None:
                 collector.add(b, jb, al, bm)
+            if alleles is not None:
+                alleles.add(b, jb, al, bm, paired=paired)
             if w is not None:
                 cb_gpu = matcher.resolve_batch_packed(bm) if matcher is not None else None
                 bam_bytes = bam_records(
@@ -202,6 +262,12 @@ def mem(
                 w.write(bam_bytes)  # compressed and written while the next group is aligned
                 del bam_bytes, cb_gpu
             del jb, al, b, bm
-    if collector is not None:
-        return collector.write(fragments, level=level)
+    frag_stats = collector.write(fragments, level=level) if collector is not None else None
+    snp_stats = alleles.write(snp_out) if alleles is not None else None
+    if frag_stats is not None and snp_stats is not None:
+        return frag_stats, snp_stats
+    if frag_stats is not None:
+        return frag_stats
+    if snp_stats is not None:
+        return snp_stats
     return None

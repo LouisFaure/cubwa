@@ -121,6 +121,28 @@ cubwa mem GRCh38/genome.fa atac_R1.fq.gz atac_R3.fq.gz \
   `cubam markdup` followed by `cubam fragments` (Cell Ranger ARC 2.0.2).
   Files ending in `.gz` are BGZF-compressed and ready for `tabix -p bed`.
 
+## Allele counts at known sites (`cellsnp-lite`)
+
+With `--snp-sites` and `--snp-out`, cubwa counts alleles at known VCF sites on
+the fly — per cell when `--barcode-fastq` is given (10x scATAC / Multiome), or
+single-sample bulk otherwise — writing `cellSNP.base.vcf`,
+`cellSNP.samples.tsv`, and `cellSNP.tag.{AD,DP,OTH}.mtx` ready for `vireo`,
+`numbat`, and similar tools:
+
+```bash
+cubwa mem GRCh38/genome.fa atac_R1.fq.gz atac_R3.fq.gz \
+    --barcode-fastq atac_R2.fq.gz \
+    --barcode-whitelist 737K-arc-v1.txt.gz \
+    --fragments fragments.tsv.gz \
+    --snp-sites snps.vcf.gz --snp-out pileup/ \
+    --snp-barcodes cells.txt --snp-min-count 2
+```
+
+Primary reads are deduplicated per `(site, barcode, pair_key)` with
+`samtools markdup` pair scores and read-name tie-breaks (matching
+`cubam markdup` followed by `cubam cellsnp --UMItag None`), without writing or
+sorting a BAM file. Disable deduplication with `--snp-no-dedup`.
+
 ## Batches and insert sizes
 
 bwa reads its input in batches of `-K` bases and estimates the insert size

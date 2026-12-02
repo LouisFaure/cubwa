@@ -10,9 +10,9 @@ GPU memory and a fraction of the host RAM.
 
 Instead of SAM text, cubwa writes BGZF-compressed BAM directly on the GPU (via
 [cubam](https://github.com/LouisFaure/cubam), ready for GPU `cubam sort` and `cubam markdup`), can call sorted
-10x scATAC / Multiome `fragments.tsv.gz` directly from raw FASTQs without writing a BAM (`--barcode-fastq` +
-`--fragments`), accepts `https://` alongside `http://`, `ftp://`, pipes, and local FASTQ files, and fits on smaller
-GPUs down to ~8.5 GiB of VRAM via `--group` without changing the output.
+10x scATAC / Multiome `fragments.tsv.gz` and `cellsnp-lite` allele counts directly from raw FASTQs without writing a
+BAM (`--fragments`, `--snp-sites` / `--snp-out`), accepts `https://` alongside `http://`, `ftp://`, pipes, and local
+FASTQ files, and fits on smaller GPUs down to ~8.5 GiB of VRAM via `--group` without changing the output.
 
 ## Speed
 
@@ -54,10 +54,11 @@ cubwa mem -R '@RG\tID:s1\tSM:s1' GRCh38/genome.fa reads_R1.fq.gz reads_R2.fq.gz 
 cubam sort out.bam -o sorted.bam
 cubam markdup sorted.bam -o marked.bam
 
-# 10x scATAC / Multiome ATAC: raw FASTQs straight to sorted fragments.tsv.gz (no BAM written)
+# 10x scATAC / Multiome ATAC: raw FASTQs straight to fragments.tsv.gz and cellsnp-lite counts (no BAM written)
 cubwa mem GRCh38/genome.fa atac_R1.fq.gz atac_R3.fq.gz \
     --barcode-fastq atac_R2.fq.gz --barcode-whitelist 737K-arc-v1.txt.gz \
-    --fragments fragments.tsv.gz --drop-chroms chrM
+    --fragments fragments.tsv.gz --drop-chroms chrM \
+    --snp-sites snps.vcf.gz --snp-out pileup/ --snp-min-count 2
 
 # Stream interleaved pairs directly from SRA (no FASTQ on disk)
 prefetch SRR123
@@ -74,8 +75,9 @@ cubwa mem GRCh38/genome.fa -o ERR194147.bam $(ffq --ftp ERR194147 \
   `--barcode-fastq` (16 bp scATAC or 24 bp Multiome ATAC `R2`, with orientation/offset auto-detection and 1MM
   posterior correction against `--barcode-whitelist`).
 - **Outputs:** writes input-order (unsorted) BAM to `-o` (with `bwa mem` 0.7.19's `@HD`/`@SQ`/`@RG` header and tags,
-  plus `CB:Z:` when `--barcode-fastq` is given) and/or sorted Cell Ranger-compatible ATAC fragments (`--fragments`,
-  BGZF-compressed when ending in `.gz`, matching `cubam markdup` + `cubam fragments`).
+  plus `CB:Z:` when `--barcode-fastq` is given), sorted Cell Ranger-compatible ATAC fragments (`--fragments`,
+  BGZF-compressed when ending in `.gz`), and/or `cellsnp-lite` 1.2.3 allele counts (`--snp-sites` + `--snp-out`,
+  per-cell with `--barcode-fastq` or single-sample bulk without).
 
 From Python, load the index once on the GPU and align multiple samples without reloading:
 
