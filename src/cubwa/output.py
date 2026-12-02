@@ -239,16 +239,29 @@ def _rg_id(rg_line: str | None) -> bytes:
 
 
 def bam_records(
-    index: BwaIndex, batch, jb: Jobs, al: Alignments, rg_line: str | None = None, flag: int = 0, paired: bool = False
+    index: BwaIndex,
+    batch,
+    jb: Jobs,
+    al: Alignments,
+    rg_line: str | None = None,
+    flag: int = 0,
+    paired: bool = False,
+    cb=None,
+    cb_len: int = 0,
+    cb_suffix: str = "",
 ):
     """The BAM records of a batch, as bytes on the GPU (cupy uint8). Paired: mates alternate, each read's
-    last job is its mate-info job."""
+    last job is its mate-info job. Optional ``cb`` holds packed 2-bit barcodes (int64, -1 for none) per pair
+    (when ``paired``) or per read, written as ``CB:Z:`` tags."""
     import cupy as cp
 
     n_reads = len(batch)
     ctg_names, ctg_off = _contig_names(index)
     rg = _rg_id(rg_line)
     rg_gpu = cp.asarray(np.frombuffer(rg or b"\0", np.uint8))
+    cb_sfx = cb_suffix.encode()
+    cb_sfx_gpu = cp.asarray(np.frombuffer(cb_sfx or b"\0", np.uint8))
+    cb_arg = np.uint64(0) if cb is None else cp.asarray(cb, dtype=cp.int64)
     n_jobs = (jb.start[1:] - jb.start[:-1]).astype(cp.int32)
     sizes = cp.zeros(n_reads, cp.int64)
     fn = _kernels.kernel("bam_records", 64)
@@ -284,6 +297,10 @@ def bam_records(
             rg_gpu,
             np.int32(len(rg)),
             np.int32(flag),
+            cb_arg,
+            np.int32(cb_len),
+            cb_sfx_gpu,
+            np.int32(len(cb_sfx)),
             sizes,
             out,
             out_off,

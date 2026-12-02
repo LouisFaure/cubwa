@@ -2570,7 +2570,8 @@ __device__ long long cigar_rlen(const unsigned* cg, int n) {
 __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int n_jobs, int n_rec,
                                         const char* name, int l_name, const unsigned char* seq,
                                         const unsigned char* qual, int l_seq, const char* rg, int l_rg,
-                                        int opt_flag, long long tm) {
+                                        int opt_flag, long long tm, long long cb_val, int cb_len,
+                                        const char* cb_sfx, int l_cb_sfx) {
     long long start = b.n;
     bool paired = tm >= 0;
     for (int which = 0; which < n_rec; ++which) {
@@ -2702,6 +2703,14 @@ __device__ long long write_read_records(Buf& b, const Alns& A, long long j0, int
             }
             b.c(0);
         }
+        if (cb_val >= 0 && cb_len > 0) {
+            static const char ACGT[4] = {'A', 'C', 'G', 'T'};
+            b.c('C'); b.c('B'); b.c('Z');
+            for (int k = cb_len - 1; k >= 0; --k)
+                b.c((unsigned char)ACGT[(cb_val >> (2 * k)) & 3u]);
+            if (l_cb_sfx) b.str(cb_sfx, l_cb_sfx);
+            b.c(0);
+        }
         if (b.p) {  // block_size
             unsigned bs = (unsigned)(b.n - rec0 - 4);
             b.p[rec0] = bs & 0xff; b.p[rec0 + 1] = (bs >> 8) & 0xff; b.p[rec0 + 2] = (bs >> 16) & 0xff;
@@ -2721,7 +2730,8 @@ extern "C" __global__ void bam_records(int paired, int n_reads, const long long*
                                   const char* ctg_names, const long long* ctg_name_off, const unsigned char* names,
                                   const long long* name_off, const int* name_len, const unsigned char* seqs,
                                   const unsigned char* quals, const long long* off, const int* lens, const char* rg,
-                                  int l_rg, int opt_flag, long long* sizes, unsigned char* out,
+                                  int l_rg, int opt_flag, const long long* read_cb, int cb_len, const char* cb_sfx,
+                                  int l_cb_sfx, long long* sizes, unsigned char* out,
                                   const long long* out_off) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_reads) return;
@@ -2733,8 +2743,10 @@ extern "C" __global__ void bam_records(int paired, int n_reads, const long long*
     b.p = out ? out + out_off[r] : 0;
     b.n = 0;
     long long tm = paired ? jstart[r ^ 1] + n_jobs[r ^ 1] - 1 : -1;
+    long long cb_val = read_cb ? read_cb[paired ? (r >> 1) : r] : -1;
     long long n = write_read_records(b, A, jstart[r], n_jobs[r], n_rec[r], (const char*)names + name_off[r],
-                                     name_len[r], seqs + off[r], quals + off[r], lens[r], rg, l_rg, opt_flag, tm);
+                                     name_len[r], seqs + off[r], quals + off[r], lens[r], rg, l_rg, opt_flag, tm,
+                                     cb_val, cb_len, cb_sfx, l_cb_sfx);
     if (!out) sizes[r] = n;
 }
 

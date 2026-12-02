@@ -93,6 +93,34 @@ and a `@PG` line with the cubwa command. With `-R`, every record gets the
 blocks are compressed on the GPU, by cubam, while the next reads are
 aligned.
 
+## 10x scATAC and Multiome fragments
+
+With `--barcode-fastq` and `--fragments`, cubwa calls sorted, deduplicated
+ATAC fragments directly while aligning — no BAM file needs to be written or
+sorted:
+
+```bash
+cubwa mem GRCh38/genome.fa atac_R1.fq.gz atac_R3.fq.gz \
+    --barcode-fastq atac_R2.fq.gz \
+    --barcode-whitelist 737K-arc-v1.txt.gz \
+    --fragments fragments.tsv.gz --drop-chroms chrM
+```
+
+- **Barcodes:** with `--barcode-whitelist` (plain or gzipped), cubwa
+  auto-detects forward vs. reverse-complement orientation and the 8 bp spacer
+  offset of 24 bp 10x Multiome ATAC `R2` reads on the first batch, then
+  resolves 1-mismatch barcodes using global exact-match counts and base
+  qualities (posterior >= 0.975). Override with `--barcode-rc` /
+  `--no-barcode-rc` and `--barcode-offset`, or add `-1` with
+  `--barcode-suffix -1`. When `-o` is also given, matched barcodes are written
+  as `CB:Z:` tags in the BAM.
+- **Fragment rules:** unclipped 5' ends shifted by +4 / -5 bp (Tn5), clipped
+  to contig length, opposite-strand inward-facing pairs within 5,000 bp, both
+  mates with MAPQ > 30 (`--frag-min-mapq 31`), deduplicated with
+  `samtools markdup` pair scores and representative filtering — matching
+  `cubam markdup` followed by `cubam fragments` (Cell Ranger ARC 2.0.2).
+  Files ending in `.gz` are BGZF-compressed and ready for `tabix -p bed`.
+
 ## Batches and insert sizes
 
 bwa reads its input in batches of `-K` bases and estimates the insert size
@@ -110,6 +138,6 @@ output (see [GPU memory](install.md#gpu-memory)).
 
 ## Options
 
-cubwa runs bwa mem with its default scoring and thresholds. Apart from `-K`
-and `-R`, bwa's options are not available yet. See {doc}`matching` for what
+cubwa runs bwa mem with its default scoring and thresholds. Apart from `-K`,
+`-R` and `-p`, bwa's options are not available yet. See {doc}`matching` for what
 else is not supported.

@@ -105,6 +105,11 @@ class ReadBatch:
     first_id: int  # index of the first read in the input (mates counted apart)
     # start of each bwa batch in this batch, and the end: bwa estimates insert sizes per bwa batch
     bwa_batches: object = None
+    # optional barcode FASTQ (e.g. 10x scATAC R2): one entry per pair (PE) or per read (SE)
+    bc_codes: object = None  # cupy uint8
+    bc_quals: object = None  # cupy uint8
+    bc_offsets: object = None  # cupy int64
+    bc_lengths: object = None  # cupy int32
 
     def __len__(self) -> int:
         return int(self.lengths.shape[0])
@@ -394,23 +399,31 @@ def read_batches(
     chunk_bytes: int = CHUNK_BYTES,
     sources: list[_Inflater] | None = None,
     interleaved: bool = False,
+    barcode_path: str | Path | None = None,
 ) -> Iterator[ReadBatch]:
     """Yield the batches of bwa mem from one FASTQ file, or two for pairs.
 
     ``sources``: the readers of the files, already started (see :func:`read_groups`).
     ``interleaved``: the one file holds pairs, mates side by side with the same name (bwa -p). The batches are
     those of a single file, and their reads alternate as they do with two files.
+    ``barcode_path``: optional FASTQ holding one barcode read per read (single-end) or per pair (paired-end),
+    read in lockstep without changing ``-K`` batch boundaries.
     """
     import cupy as cp
 
+    if interleaved and barcode_path is not None:
+        raise ValueError("interleaved pairs (-p) cannot be combined with a separate barcode FASTQ")
     table = cp.asarray(NT4)
+    pairs = path2 is not None
+    has_bc = barcode_path is not None
+    paths = [path, *([path2] if pairs else []), *([barcode_path] if has_bc else [])]
     if sources is None:
-        sources = [_Inflater(p, chunk_bytes) for p in ([path, path2] if path2 else [path])]
+        sources = [_Inflater(p, chunk_bytes) for p in paths]
     streams = [_records(src) for src in sources]
     pending = [_Records.empty() for _ in streams]
     done = [False] * len(streams)
     first_id = 0
-    pairs = path2 is not None
+    k = 2 if pairs else 1
     while True:
         m = min(len(p) for p in pending)
         sizes = pending[0].seq_len[:m].astype(cp.int64)
@@ -418,6 +431,7 @@ def read_batches(
             sizes = sizes + pending[1].seq_len[:m]
         n = _cut(sizes, chunk_size, pairs, final=all(done))
         if n is None:  # not enough records yet: read on in the shortest stream(s)
+            progressed = False
             for s in range(len(streams)):
                 if len(pending[s]) == m and not done[s]:
                     nxt = next(streams[s], None)
@@ -425,26 +439,54 @@ def read_batches(
                         done[s] = True
                     else:
                         pending[s] = pending[s].extend(nxt)
-            if pairs and all(done) and len(pending[0]) != len(pending[1]):
-                raise ValueError(f"{path} and {path2} have different numbers of reads")
+                    progressed = True
+            if not progressed:
+                for s in range(len(streams)):
+                    if not done[s]:
+                        nxt = next(streams[s], None)
+                        if nxt is None:
+                            done[s] = True
+                        else:
+                            pending[s] = pending[s].extend(nxt)
+            if any(done):
+                for s in range(len(streams)):
+                    if done[s] and any(len(pending[t]) > len(pending[s]) for t in range(len(streams))):
+                        if pairs and len(pending[0]) != len(pending[1]):
+                            raise ValueError(f"{path} and {path2} have different numbers of reads")
+                        raise ValueError(f"{path} and {barcode_path} have different numbers of reads")
+            if all(done):
+                if pairs and len(pending[0]) != len(pending[1]):
+                    raise ValueError(f"{path} and {path2} have different numbers of reads")
+                if has_bc and len(pending[0]) != len(pending[k]):
+                    raise ValueError(f"{path} and {barcode_path} have different numbers of reads")
             continue
         if n == 0:
             return
         heads = [p.head(n) for p in pending]
         pending = [p.tail(n) for p in pending]
-        k = len(heads)
+        rheads = heads[:k]
         # read j of stream s goes to row j * k + s: mates alternate
         lens = cp.empty(n * k, cp.int32)
         nlens = cp.empty(n * k, cp.int32)
         sels = []
-        for s, h in enumerate(heads):
+        for s, h in enumerate(rheads):
             lens[s::k] = h.seq_len
             nlens[s::k] = h.name_len
             sels.append(cp.arange(s, n * k, k, dtype=cp.int64))
-        codes, offsets = _gather([(h.data, h.seq_off, sel) for h, sel in zip(heads, sels, strict=True)], lens, table)
-        quals, _ = _gather([(h.data, h.qual_off, sel) for h, sel in zip(heads, sels, strict=True)], lens)
-        names, name_offsets = _gather([(h.data, h.name_off, sel) for h, sel in zip(heads, sels, strict=True)], nlens)
-        batch = ReadBatch(codes, quals, offsets, lens, names, name_offsets, nlens, first_id)
+        codes, offsets = _gather([(h.data, h.seq_off, sel) for h, sel in zip(rheads, sels, strict=True)], lens, table)
+        quals, _ = _gather([(h.data, h.qual_off, sel) for h, sel in zip(rheads, sels, strict=True)], lens)
+        names, name_offsets = _gather([(h.data, h.name_off, sel) for h, sel in zip(rheads, sels, strict=True)], nlens)
+        bc_codes = bc_quals = bc_offsets = bc_lengths = None
+        if has_bc:
+            bh = heads[k]
+            bsel = cp.arange(n, dtype=cp.int64)
+            bc_lengths = bh.seq_len.copy()
+            bc_codes, bc_offsets = _gather([(bh.data, bh.seq_off, bsel)], bc_lengths, table)
+            bc_quals, _ = _gather([(bh.data, bh.qual_off, bsel)], bc_lengths)
+        batch = ReadBatch(
+            codes, quals, offsets, lens, names, name_offsets, nlens, first_id,
+            bc_codes=bc_codes, bc_quals=bc_quals, bc_offsets=bc_offsets, bc_lengths=bc_lengths,
+        )
         if interleaved:
             _check_mates(batch, path)
         yield batch
@@ -461,6 +503,13 @@ def _concat(batches: list[ReadBatch]) -> ReadBatch:
     code_base = np.cumsum([0] + [int(b.codes.shape[0]) for b in batches[:-1]])
     name_base = np.cumsum([0] + [int(b.names.shape[0]) for b in batches[:-1]])
     starts = np.cumsum([0] + [len(b) for b in batches])
+    bc_codes = bc_quals = bc_offsets = bc_lengths = None
+    if batches[0].bc_codes is not None:
+        bc_base = np.cumsum([0] + [int(b.bc_codes.shape[0]) for b in batches[:-1]])
+        bc_codes = cp.concatenate([b.bc_codes for b in batches])
+        bc_quals = cp.concatenate([b.bc_quals for b in batches])
+        bc_offsets = cp.concatenate([b.bc_offsets + int(o) for b, o in zip(batches, bc_base, strict=True)])
+        bc_lengths = cp.concatenate([b.bc_lengths for b in batches])
     return ReadBatch(
         codes=cp.concatenate([b.codes for b in batches]),
         quals=cp.concatenate([b.quals for b in batches]),
@@ -471,6 +520,10 @@ def _concat(batches: list[ReadBatch]) -> ReadBatch:
         name_lengths=cp.concatenate([b.name_lengths for b in batches]),
         first_id=batches[0].first_id,
         bwa_batches=starts.astype(np.int64),
+        bc_codes=bc_codes,
+        bc_quals=bc_quals,
+        bc_offsets=bc_offsets,
+        bc_lengths=bc_lengths,
     )
 
 
@@ -481,6 +534,7 @@ def read_groups(
     group_bases: int = 100_000_000,
     chunk_bytes: int = CHUNK_BYTES,
     interleaved: bool = False,
+    barcode_path: str | Path | None = None,
 ) -> Iterator[ReadBatch]:
     """Yield bwa batches grouped to about ``group_bases`` bases, to fill the GPU.
 
@@ -489,8 +543,14 @@ def read_groups(
     files start to be inflated when this is called, before the first group is
     asked for.
     """
-    sources = [_Inflater(p, chunk_bytes).start() for p in ([path, path2] if path2 else [path])]
-    return _groups(read_batches(path, path2, chunk_size, chunk_bytes, sources, interleaved), group_bases)
+    if interleaved and barcode_path is not None:
+        raise ValueError("interleaved pairs (-p) cannot be combined with a separate barcode FASTQ")
+    paths = [path, *([path2] if path2 is not None else []), *([barcode_path] if barcode_path is not None else [])]
+    sources = [_Inflater(p, chunk_bytes).start() for p in paths]
+    return _groups(
+        read_batches(path, path2, chunk_size, chunk_bytes, sources, interleaved, barcode_path=barcode_path),
+        group_bases,
+    )
 
 
 def _groups(batches: Iterator[ReadBatch], group_bases: int) -> Iterator[ReadBatch]:

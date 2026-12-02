@@ -5,8 +5,18 @@ from __future__ import annotations
 import argparse
 import shlex
 import sys
+from pathlib import Path
 
 from . import __version__
+
+
+def _parse_chrom_list(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    p = Path(value)
+    if p.is_file():
+        return [ln.strip() for ln in p.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+    return [x.strip() for x in value.split(",") if x.strip()]
 
 
 def _mem(a) -> None:
@@ -15,6 +25,9 @@ def _mem(a) -> None:
 
     opt = MemOptions(chunk_size=a.K)
     pg = f"@PG\tID:cubwa\tPN:cubwa\tVN:{__version__}\tCL:{shlex.join(['cubwa', *sys.argv[1:]])}"
+    keep_chroms = _parse_chrom_list(a.keep_chroms)
+    drop_chroms = tuple(_parse_chrom_list(a.drop_chroms) or ())
+    max_dist = None if a.frag_max_dist == 0 else a.frag_max_dist
     mem(
         a.index,
         a.reads1,
@@ -26,6 +39,18 @@ def _mem(a) -> None:
         group_bases=a.group,
         level=a.level,
         interleaved=a.p,
+        barcode_fastq=a.barcode_fastq,
+        barcode_whitelist=a.barcode_whitelist,
+        barcode_rc=a.barcode_rc,
+        barcode_offset=a.barcode_offset,
+        barcode_suffix=a.barcode_suffix,
+        fragments=a.fragments,
+        frag_min_mapq=a.frag_min_mapq,
+        frag_max_dist=max_dist,
+        frag_proper_pair=a.frag_proper_pair,
+        frag_require_representative=not a.frag_no_representative,
+        keep_chroms=keep_chroms,
+        drop_chroms=drop_chroms,
     )
 
 
@@ -36,9 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     m = sub.add_parser(
         "mem",
-        help="align reads to a bwa index and write a BAM file",
+        help="align reads to a bwa index and write BAM and/or ATAC fragments",
         description="Align single-end or paired-end reads (FASTQ, gzipped or not) to a bwa index, with the "
-        "records of bwa mem 0.7.19, and write them as BAM in input order.",
+        "records of bwa mem 0.7.19, writing BAM in input order and/or sorted ATAC fragments.",
     )
     m.add_argument("index", help="prefix of an index built by bwa index")
     m.add_argument(
@@ -46,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="FASTQ of the reads, or of read 1: a file, a pipe, an http, https or ftp URL, or - for standard input",
     )
     m.add_argument("reads2", nargs="?", help="FASTQ of read 2, for pairs")
-    m.add_argument("-o", "--output", required=True, help="BAM file to write")
+    m.add_argument("-o", "--output", help="BAM file to write (optional when --fragments is given)")
     m.add_argument("-R", metavar="STR", help=r"read group header line such as '@RG\tID:foo\tSM:bar'")
     m.add_argument(
         "-K", type=int, default=10_000_000, help="bases per bwa batch, as bwa's -K (insert sizes are per batch)"
@@ -59,6 +84,73 @@ def build_parser() -> argparse.ArgumentParser:
     )
     m.add_argument("--group", type=int, default=100_000_000, help="bases the GPU aligns at once")
     m.add_argument("--level", type=int, default=2, help="BGZF compression level")
+
+    bc = m.add_argument_group("barcodes and ATAC fragments")
+    bc.add_argument(
+        "--barcode-fastq",
+        metavar="FILE",
+        help="FASTQ of cell barcodes (e.g. 10x scATAC R2), one read per pair (adds CB:Z: tag to BAM when -o is set)",
+    )
+    bc.add_argument(
+        "--barcode-whitelist",
+        metavar="FILE",
+        help="barcode whitelist (plain or gzipped, one per line) for 1MM correction and orientation auto-detection",
+    )
+    bc.add_argument(
+        "--barcode-rc",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="reverse-complement barcode reads (default: auto-detect against whitelist, forward without one)",
+    )
+    bc.add_argument(
+        "--barcode-offset",
+        type=int,
+        default=None,
+        help="0-based start offset of the barcode in each barcode read (default: auto-detect 0 vs right-aligned)",
+    )
+    bc.add_argument(
+        "--barcode-suffix",
+        default="",
+        metavar="STR",
+        help="suffix appended to barcodes in output, e.g. '-1' (default: none)",
+    )
+    bc.add_argument(
+        "--fragments",
+        metavar="FILE",
+        help="write sorted ATAC fragments (chrom, start, end, barcode, count), BGZF when ending in .gz",
+    )
+    bc.add_argument(
+        "--frag-min-mapq",
+        type=int,
+        default=31,
+        help="minimum MAPQ of both mates for fragments (default: 31, matching Cell Ranger MAPQ > 30)",
+    )
+    bc.add_argument(
+        "--frag-max-dist",
+        type=int,
+        default=5000,
+        help="maximum distance between mate alignment starts for fragments; 0 disables (default: 5000)",
+    )
+    bc.add_argument(
+        "--frag-proper-pair",
+        action="store_true",
+        help="require the proper-pair flag (0x2) on both mates for fragments",
+    )
+    bc.add_argument(
+        "--frag-no-representative",
+        action="store_true",
+        help="keep duplicate fragment groups even if their highest-scoring representative fails filters",
+    )
+    bc.add_argument(
+        "--keep-chroms",
+        metavar="LIST_OR_FILE",
+        help="comma-separated contigs (or file, one per line) to keep in fragments",
+    )
+    bc.add_argument(
+        "--drop-chroms",
+        metavar="LIST_OR_FILE",
+        help="comma-separated contigs (or file, one per line) to exclude from fragments (e.g. chrM)",
+    )
     m.set_defaults(func=_mem)
     return p
 
@@ -68,6 +160,17 @@ def main(argv: list[str] | None = None) -> None:
     a = p.parse_args(argv)
     if getattr(a, "p", False) and a.reads2:
         p.error("-p takes one file of interleaved pairs, not reads2")
+    if a.output is None and a.fragments is None:
+        p.error("at least one of -o/--output or --fragments is required")
+    if a.fragments is not None:
+        if not a.reads2 and not a.p:
+            p.error("--fragments requires paired-end reads (reads2)")
+        if a.barcode_fastq is None:
+            p.error("--fragments requires --barcode-fastq")
+    if a.barcode_whitelist is not None and a.barcode_fastq is None:
+        p.error("--barcode-whitelist requires --barcode-fastq")
+    if a.p and a.barcode_fastq is not None:
+        p.error("-p cannot be combined with --barcode-fastq")
     a.func(a)
 
 

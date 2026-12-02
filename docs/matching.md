@@ -29,7 +29,7 @@ field by field, for the runs where they differ (Parabricks, for one).
   tag to the reads on ALT contigs; cubwa does not write it yet.
 - **Reads of about 700 bp or more.** Chain filtering is exact for reads
   under about 700 bp.
-- **Options.** Only bwa's defaults, apart from `-K` and `-R`.
+- **Options.** Only bwa's defaults, apart from `-K`, `-R` and `-p`.
 - **Input.** FASTQ with 4-line records, as Illumina software and the SRA
   Toolkit write it; no FASTA. With `-p`, every read must have its mate:
   bwa aligns the others as single-end reads, cubwa stops on them.
