@@ -3,7 +3,7 @@
 # the output of an earlier cubwa checked against bwa), byte for byte.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-REF=${REF:-/path/to/refdata-cellranger-arc-GRCh38-2024-A/fasta/genome.fa}
+REF=${REF:?set REF to the GRCh38 FASTA, indexed with cubwa}
 WANT=${WANT:-cubwa_a086f92.bam}
 for s in ${SETS:-wgs atac}; do
     W=$HERE/work/${s}1M

@@ -3,7 +3,7 @@
 # reference alignments from CPU bwa, into tests/data/generated (git-ignored).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-GENOME=${GENOME:-/path/to/refdata-cellranger-arc-GRCh38-2024-A/fasta/genome.fa}
+GENOME=${GENOME:?set GENOME to a GRCh38 FASTA with a samtools faidx index}
 OUT=$ROOT/tests/data/generated
 BWA=$ROOT/.ref/bwa/bwa
 mkdir -p "$OUT"
