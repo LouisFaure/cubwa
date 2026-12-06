@@ -1,4 +1,4 @@
-Performance review of `d47cb01`, 2026-11-15.
+Performance review of `2948cd1`, 2026-11-15.
 
 The speed work has paid off. Fresh runs are about 5.1x faster on ATAC and
 3.2x faster on WGS than the original recorded whole-aligner baseline.
@@ -15,11 +15,11 @@ GPU peaks come from the existing NVML monitor at 100 ms intervals.
 
 | Dataset | Version | Wall time | Peak GPU | Peak host RSS |
 |---|---|---:|---:|---:|
-| ATAC 5M | Recorded `d61d888-dirty` | 113.83 s | 43.80 GiB | 12.12 GiB |
-| ATAC 5M | Current `d47cb01`, fresh run | 22.54 s | 43.78 GiB | 1.53 GiB |
+| ATAC 5M | Recorded `c1f75a7-dirty` | 113.83 s | 43.80 GiB | 12.12 GiB |
+| ATAC 5M | Current `2948cd1`, fresh run | 22.54 s | 43.78 GiB | 1.53 GiB |
 | ATAC 5M | Temporary memory prototype | 22.43 s | 35.42 GiB | 1.62 GiB |
-| WGS 5M | Recorded `d61d888-dirty` | 124.50 s | 33.98 GiB | 12.12 GiB |
-| WGS 5M | Current `d47cb01`, fresh run | 38.88 s | 33.28 GiB | 1.51 GiB |
+| WGS 5M | Recorded `c1f75a7-dirty` | 124.50 s | 33.98 GiB | 12.12 GiB |
+| WGS 5M | Current `2948cd1`, fresh run | 38.88 s | 33.28 GiB | 1.51 GiB |
 | WGS 5M | Temporary memory prototype | 38.44 s | 28.62 GiB | 1.49 GiB |
 
 The historical Parabricks runs took 52.51 s on ATAC and 51.59 s on WGS,
@@ -37,10 +37,10 @@ The recent commits address the original bottlenecks in a sensible order:
 
 | Change | Evidence recorded in the commit |
 |---|---|
-| `160219f`: plan SW jobs, batch SW, replay rescue, keep fallback | `pe_jobs` 13.6 to 1.7 s per 1M pairs |
-| `85a757b`: warp CIGAR alignment with shared DP/backtrack storage | `reg2aln` 1.68 to 0.20 s per 1M WGS pairs |
-| `e982e0e`: warp fallback for reads overflowing the first seed pass | Seeding 1.97 to 1.46 s per 1M WGS pairs |
-| `d47cb01`: pinned index reads and extension launch bounds | Index load 4.6 to 0.7 s, extension 12% faster |
+| `fb1f3de`: plan SW jobs, batch SW, replay rescue, keep fallback | `pe_jobs` 13.6 to 1.7 s per 1M pairs |
+| `dbe417c`: warp CIGAR alignment with shared DP/backtrack storage | `reg2aln` 1.68 to 0.20 s per 1M WGS pairs |
+| `ed87de7`: warp fallback for reads overflowing the first seed pass | Seeding 1.97 to 1.46 s per 1M WGS pairs |
+| `2948cd1`: pinned index reads and extension launch bounds | Index load 4.6 to 0.7 s, extension 12% faster |
 
 Those are historical stage measurements, not isolated A/B reruns in this review.
 The fresh whole-aligner runs and correctness checks support the combined result.

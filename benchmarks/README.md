@@ -27,25 +27,25 @@ whole process tree; GPU memory the peak device memory in use.
 | `atac5M` | Parabricks 4.8.0 `fq2bam --align-only` | 52.5 s | 43.9 GiB | 37.5 GiB | 100% of 10,000,208 records, without `MQ` |
 | `wgs5M` | bwa 0.7.19, 6 threads | ~640 s\* | 5.3 GiB | | |
 | `wgs5M` | Parabricks 4.8.0 `fq2bam --align-only` | 51.6 s | 28.8 GiB | 37.5 GiB | 100% of 10,000,006 records, without `MQ` |
-| `atac5M` | cubwa (d61d888) | 113.8 s | 12.1 GiB | 43.8 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (d61d888) | 124.5 s | 12.1 GiB | 34.0 GiB | 100% of 10,000,006 records |
-| `atac5M` | cubwa (46f6665) | 21.9 s | 1.5 GiB | 26.2 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (46f6665) | 37.8 s | 1.5 GiB | 22.1 GiB | 100% of 10,000,006 records |
-| `atac5M` | cubwa (9ae366a) | 20.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (9ae366a) | 31.8 s | 1.5 GiB | 20.9 GiB | 100% of 10,000,006 records |
-| `atac5M` | cubwa (7d5eaa3) | 16.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (7d5eaa3) | 29.4 s | 1.5 GiB | 21.9 GiB | 100% of 10,000,006 records |
-| `atac5M` | cubwa (8448689) | 9.95 s | 1.9 GiB | 21.0 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (8448689) | 21.6 s | 1.9 GiB | 18.5 GiB | 100% of 10,000,006 records |
-| `atac5M` | cubwa (f710d4f) | 9.83 s | 1.8 GiB | 21.0 GiB | 100% of 10,000,208 records |
-| `wgs5M` | cubwa (f710d4f) | 19.0 s | 1.9 GiB | 18.3 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (c1f75a7) | 113.8 s | 12.1 GiB | 43.8 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (c1f75a7) | 124.5 s | 12.1 GiB | 34.0 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (2503431) | 21.9 s | 1.5 GiB | 26.2 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (2503431) | 37.8 s | 1.5 GiB | 22.1 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (9a65412) | 20.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (9a65412) | 31.8 s | 1.5 GiB | 20.9 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (6dac084) | 16.2 s | 1.5 GiB | 26.1 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (6dac084) | 29.4 s | 1.5 GiB | 21.9 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (1621afc) | 9.95 s | 1.9 GiB | 21.0 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (1621afc) | 21.6 s | 1.9 GiB | 18.5 GiB | 100% of 10,000,006 records |
+| `atac5M` | cubwa (ee97d2b) | 9.83 s | 1.8 GiB | 21.0 GiB | 100% of 10,000,208 records |
+| `wgs5M` | cubwa (ee97d2b) | 19.0 s | 1.9 GiB | 18.3 GiB | 100% of 10,000,006 records |
 
-cubwa (f710d4f) is 5.3x faster than Parabricks on `atac5M` and 2.7x on
+cubwa (ee97d2b) is 5.3x faster than Parabricks on `atac5M` and 2.7x on
 `wgs5M`, with half its GPU memory and far less host memory. Wall times include loading
 the index (0.7 s, from the page cache) and assume the kernels are already
 compiled: a first run builds them, about 10 s per read-length bucket.
 
-What changed since d61d888: mate rescue runs its Smith-Waterman as a batch of
+What changed since c1f75a7: mate rescue runs its Smith-Waterman as a batch of
 jobs, one thread each, and replays the rest of `mem_matesw` per pair (13.6 s
 to 1.7 s per 1M WGS pairs); the CIGAR global alignments run one warp per job
 (8x); repetitive reads are seeded one warp per read; the index is streamed to
@@ -56,7 +56,7 @@ On 1M WGS pairs the GPU time (5.9 s) splits into extension (26%), seeding
 (24%), the rescue Smith-Waterman (14%), pairing (6%), SA lookup (5%) and the
 rest below 4% each.
 
-What changed from 46f6665 to 9ae366a: in seed extension, the per-seed
+What changed from 2503431 to 9a65412: in seed extension, the per-seed
 bookkeeping (seed order, containment tests, seed coverage) runs across the warp
 instead of on one lane, and each DP row runs in one pass. In seeding, the second
 pass (re-seeding inside long SMEMs) runs as separate jobs, one warp each, and
@@ -66,7 +66,7 @@ reads, extension went from 0.40 to 0.32 s and seeding from 0.47 to 0.20 s; on
 (stages synchronised one by one) the longest steps are now mate rescue and
 pairing (1.6 s), extension (1.2 s), seeding and chaining (0.6 s each).
 
-From 9ae366a to 7d5eaa3, mate rescue and pairing: the sorts that bwa runs on
+From 9a65412 to 6dac084, mate rescue and pairing: the sorts that bwa runs on
 long hit lists (the rescue dedup, mark primary, mem_pair) run as parallel rank
 sorts when the keys are distinct, which is when any sort gives bwa's order;
 pairs with 128+ hits run the planning and pairing kernels one warp per pair;
@@ -75,7 +75,7 @@ the striped Smith-Waterman emulation drops redundant saturations. Per group
 0.375 to 0.25 s. The rescue Smith-Waterman is now most of what remains (0.30
 and 0.19 s), three quarters of it in the lazy-F loop that exactness requires.
 
-From 7d5eaa3 to 8448689:
+From 6dac084 to 1621afc:
 - Host work overlaps the GPU. Each FASTQ file is inflated by a process of
   its own into page-locked shared memory, starting while the index loads; a
   thread inflating in the main process lost the GIL to the kernel launches,
@@ -102,7 +102,7 @@ From 7d5eaa3 to 8448689:
 Per group, pe_jobs went from 0.87 to 0.55 s on ATAC and from 0.25 to 0.20 s on
 WGS.
 
-From 8448689 to f710d4f: the lazy-F loop of the rescue Smith-Waterman runs in
+From 1621afc to ee97d2b: the lazy-F loop of the rescue Smith-Waterman runs in
 closed form. That loop only lowers f and raises H to it, so H ends as the max
 of H and the f entering its lane, less e_ins per segment; the f entering each
 lane is a scan over the 16 lanes. One pass with no branch replaces up to 16

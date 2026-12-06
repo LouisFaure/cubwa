@@ -8,7 +8,7 @@ Two sets of 5 million read pairs, aligned to GRCh38
   fragments of 400 ± 50 bp)
 
 All runs on one NVIDIA A100 80 GB, 6 CPU threads and 96 GiB of host memory,
-with `-K 10000000` and gzipped FASTQ input. cubwa is at commit f710d4f.
+with `-K 10000000` and gzipped FASTQ input. cubwa is at commit ee97d2b.
 
 ## Speed and memory
 
@@ -44,7 +44,7 @@ added in 0.7.18). 0.7.17 to 0.7.19 give the same alignments otherwise.
 ## Smaller GPUs
 
 Peak GPU memory and time with smaller groups (`--group`), against 100 Mb
-groups (measured at commit 8d7f066):
+groups (measured at commit 57ea230):
 
 | `--group` | ATAC: time, peak | WGS: time, peak |
 |---:|---:|---:|
